@@ -186,6 +186,8 @@ TEST(IntegrationWebdavRedirect, Follows302AndDropsIntermediateBody) {
 
   Stream stream = openStream(base, "/redirect", {}, opts);
   ASSERT_EQ(stream.status, 200);
+  EXPECT_EQ(stream.redirect_count, 1);
+  EXPECT_NE(stream.effective_url.find("/file"), std::string::npos);
   EXPECT_EQ(read_all(stream), "0123456789");
   stream.reset();
 }
@@ -201,6 +203,8 @@ TEST(IntegrationWebdavRedirect, SupportsRangeAfterDirect200) {
 
   Stream full = openStream(base, "/file", {}, opts);
   ASSERT_EQ(full.status, 200);
+  EXPECT_EQ(full.redirect_count, 0);
+  EXPECT_NE(full.effective_url.find("/file"), std::string::npos);
   EXPECT_EQ(read_all(full), "0123456789");
   full.reset();
 

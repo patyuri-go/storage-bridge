@@ -62,7 +62,9 @@ struct Stream {
   std::function<long long(char* buf, std::size_t n)> read;
   std::function<void()> close;
   int status = 0;
+  long redirect_count = 0;
   std::map<std::string, std::string> headers;
+  std::string effective_url; // 跟随重定向后的最终 URL
 
   void reset() {
     if (close) {
@@ -71,7 +73,9 @@ struct Stream {
     read = nullptr;
     close = nullptr;
     status = 0;
+    redirect_count = 0;
     headers.clear();
+    effective_url.clear();
   }
 };
 

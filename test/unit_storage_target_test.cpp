@@ -77,6 +77,24 @@ TEST(UnitStorageTarget, MakeStorageTarget) {
   EXPECT_EQ(target->base_path, "/dav/");
   EXPECT_EQ(target->username, "u");
   EXPECT_EQ(target->password, "p");
+  EXPECT_FALSE(target->redirect);
+
+  const std::string redirect_on =
+      R"({"username":"u","password":"p","base_path":"/dav","redirect":true})";
+  auto redirected = make_storage_target("sid", "测试库", "webdav", "h:5244", redirect_on);
+  ASSERT_TRUE(redirected.ok());
+  EXPECT_TRUE(redirected->redirect);
+
+  const std::string redirect_null =
+      R"({"username":"u","password":"p","base_path":"/dav","redirect":null})";
+  auto null_redirect = make_storage_target("sid", "测试库", "webdav", "h:5244", redirect_null);
+  ASSERT_TRUE(null_redirect.ok());
+  EXPECT_FALSE(null_redirect->redirect);
+
+  const std::string redirect_bad =
+      R"({"username":"u","password":"p","base_path":"/dav","redirect":"yes"})";
+  expect_error(make_storage_target("sid", "测试库", "webdav", "h:5244", redirect_bad),
+               ErrorCode::InvalidArgument, "redirect");
 
   expect_error(make_storage_target("sid", "n", "s3", "h:1", cfg), ErrorCode::InvalidArgument,
                "webdav");

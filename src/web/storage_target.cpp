@@ -151,6 +151,15 @@ Result<StorageTarget> make_storage_target(const std::string& storage_id, const s
     return base_path.error();
   }
 
+  bool redirect = false;
+  if (cfg.isMember("redirect") && !cfg["redirect"].isNull()) {
+    if (!cfg["redirect"].isBool()) {
+      return err(ErrorCode::InvalidArgument, "storage.config.redirect 必须是布尔值", "",
+                 storage_id);
+    }
+    redirect = cfg["redirect"].asBool();
+  }
+
   StorageTarget out;
   out.name = name;
   // webdav 默认走 http://（表里没有 protocol 字段）
@@ -158,6 +167,7 @@ Result<StorageTarget> make_storage_target(const std::string& storage_id, const s
   out.base_path = *base_path;
   out.username = cfg["username"].asString();
   out.password = cfg["password"].asString();
+  out.redirect = redirect;
   return out;
 }
 

@@ -105,6 +105,41 @@ Result<ObjectRef> Storage::stat(const std::string& uri) {
   return ref;
 }
 
+Result<std::string> Storage::redirect_target(const std::string& uri) {
+  auto url = webdav_base(uri);
+  if (!url) {
+    return url.error();
+  }
+
+  const std::vector<std::string> extra = {"Range: bytes=0-0"};
+  webdav::Stream stream = client_->open_stream(*url, url->path, extra, webdav_options());
+  const int status = stream.status;
+  const long redirects = stream.redirect_count;
+  std::string effective = stream.effective_url;
+  stream.reset();
+
+  if (status == 0) {
+    return err(ErrorCode::Network, "重定向探测失败（无法连接或不完整响应）", "",
+               redact_uri(uri));
+  }
+  if (status != 200 && status != 206) {
+    return err(ErrorCode::Storage, "重定向探测失败", cat("HTTP ", std::to_string(status)),
+               redact_uri(uri));
+  }
+  if (redirects <= 0) {
+    return err(ErrorCode::Storage, "该位置没有发生重定向", "", redact_uri(uri));
+  }
+  if (effective.empty()) {
+    return err(ErrorCode::Storage, "重定向探测失败", "没有取得最终 URL", redact_uri(uri));
+  }
+
+  webdav::Url check;
+  if (!webdav::parseUrl(effective, check)) {
+    return err(ErrorCode::Storage, "最终 URL 不是合法的 http(s) URL", effective, redact_uri(uri));
+  }
+  return effective;
+}
+
 Status Storage::list(const std::string& base, const std::function<Status(const ObjectRef&)>& cb) {
   auto url = webdav_base(base);
   if (!url) {

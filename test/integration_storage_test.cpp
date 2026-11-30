@@ -19,7 +19,7 @@ StorageNodeRecord sample_record() {
   rec.name = "测试库";
   rec.type = "webdav";
   rec.endpoint = "10.0.0.1:5244";
-  rec.config_json = R"({"username":"u","password":"p","base_path":"/dav"})";
+  rec.config_json = R"({"username":"u","password":"p","base_path":"/dav","redirect":true})";
   rec.state = "active";
   return rec;
 }
@@ -31,7 +31,7 @@ std::string create_body() {
     "type": "webdav",
     "endpoint": "http://10.0.0.1:5244/",
     "state": "active",
-    "config": {"username":"u","password":"p","base_path":"dav"}
+    "config": {"username":"u","password":"p","base_path":"dav","redirect":true}
   })";
 }
 
@@ -50,6 +50,7 @@ TEST_F(IntegrationTest, ListStorages) {
   EXPECT_EQ(item["config"]["username"].asString(), "u");
   EXPECT_EQ(item["config"]["base_path"].asString(), "/dav");
   EXPECT_TRUE(item["config"]["has_password"].asBool());
+  EXPECT_TRUE(item["config"]["redirect"].asBool());
   EXPECT_FALSE(item["config"].isMember("password"));
 }
 
@@ -73,6 +74,7 @@ TEST_F(IntegrationTest, GetStorage) {
   const auto body = parse_json(response.body);
   EXPECT_EQ(body["storage_id"].asString(), kStorageId);
   EXPECT_EQ(body["name"].asString(), "测试库");
+  EXPECT_TRUE(body["config"]["redirect"].asBool());
 }
 
 TEST_F(IntegrationTest, GetStorageRejectsInvalidUuid) {
@@ -131,7 +133,25 @@ TEST_F(IntegrationTest, UpsertCreatesStorage) {
   EXPECT_EQ(body["name"].asString(), "新库");
   EXPECT_EQ(body["config"]["base_path"].asString(), "/dav/");
   EXPECT_TRUE(body["config"]["has_password"].asBool());
+  EXPECT_TRUE(body["config"]["redirect"].asBool());
   EXPECT_FALSE(body["config"].isMember("password"));
+}
+
+TEST_F(IntegrationTest, UpsertRejectsInvalidRedirect) {
+  EXPECT_CALL(runtime().db(), upsert_storage(testing::_)).Times(0);
+
+  std::string body = create_body();
+  const std::string from = R"("redirect":true)";
+  const std::string to = R"("redirect":"yes")";
+  const auto at = body.find(from);
+  ASSERT_NE(at, std::string::npos);
+  body.replace(at, from.size(), to);
+
+  const HttpResponse response = http_post_json(runtime().port(), "/api/storages", body);
+  EXPECT_EQ(response.status, 400);
+  const auto json = parse_json(response.body);
+  EXPECT_EQ(json["error"]["code"].asString(), "invalid_argument");
+  EXPECT_NE(json["error"]["message"].asString().find("redirect"), std::string::npos);
 }
 
 TEST_F(IntegrationTest, UpsertUpdateChecksExistingStorage) {

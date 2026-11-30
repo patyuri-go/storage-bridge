@@ -566,6 +566,14 @@ Stream openStream(const Url& base, const std::string& path, const std::vector<st
     state->buffer.erase(0, take);
     return static_cast<long long>(take);
   };
+  char* effective = nullptr;
+  if (curl_easy_getinfo(state->easy, CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective) {
+    s.effective_url = effective;
+  }
+  long redirects = 0;
+  if (curl_easy_getinfo(state->easy, CURLINFO_REDIRECT_COUNT, &redirects) == CURLE_OK) {
+    s.redirect_count = redirects;
+  }
   s.close = [state]() { state->shutdown(); };
   return s;
 }

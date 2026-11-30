@@ -25,6 +25,7 @@ Json::Value storage_record_json(const StorageNodeRecord& rec) {
   cfg_out["username"] = "";
   cfg_out["base_path"] = "";
   cfg_out["has_password"] = false;
+  cfg_out["redirect"] = false;
 
   Json::CharReaderBuilder builder;
   std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
@@ -41,6 +42,9 @@ Json::Value storage_record_json(const StorageNodeRecord& rec) {
       }
       if (cfg.isMember("password") && cfg["password"].isString()) {
         cfg_out["has_password"] = !cfg["password"].asString().empty();
+      }
+      if (cfg.isMember("redirect") && cfg["redirect"].isBool()) {
+        cfg_out["redirect"] = cfg["redirect"].asBool();
       }
     }
   } else {
@@ -201,10 +205,21 @@ void StorageController::upsert(const drogon::HttpRequestPtr& req,
     return;
   }
 
+  bool redirect = false;
+  if (cfg.isMember("redirect") && !cfg["redirect"].isNull()) {
+    if (!cfg["redirect"].isBool()) {
+      callback(error_response(
+          err(ErrorCode::InvalidArgument, "params.config.redirect 必须是布尔值")));
+      return;
+    }
+    redirect = cfg["redirect"].asBool();
+  }
+
   Json::Value cfg_out(Json::objectValue);
   cfg_out["username"] = username;
   cfg_out["password"] = password;
   cfg_out["base_path"] = *base_path;
+  cfg_out["redirect"] = redirect;
   in.config_json = compact(cfg_out).asString();
 
   submit_reply(callback, [in, create](IDatabase& db) -> Result<Reply> {

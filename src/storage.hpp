@@ -34,6 +34,10 @@ public:
   Status list(const std::string& base, const std::function<Status(const ObjectRef&)>& cb);
   Result<ObjectRef> stat(const std::string& uri);
 
+  // 只探测 GET 的重定向链，返回 libcurl 跟随后的最终直链。
+  // 带 Range: bytes=0-0 发起轻量请求，不读 body；用于把上游签名 URL 透传给客户端。
+  Result<std::string> redirect_target(const std::string& uri);
+
 private:
   friend class Reader;
 

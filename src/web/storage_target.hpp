@@ -33,6 +33,7 @@ struct StorageTarget {
   std::string base_path; // 规范化后的 base_path，首尾都带 /
   std::string username;
   std::string password;
+  bool redirect = false; // true：content 接口把上游最终直链以 302 透传给客户端
 };
 
 Result<StorageTarget> load_storage_target(IDatabase& store, const std::string& storage_id);

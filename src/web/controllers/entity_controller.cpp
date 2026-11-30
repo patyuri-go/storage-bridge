@@ -140,6 +140,23 @@ struct RaceState {
   std::vector<std::string> failures; // "storage 名: 错误"
 };
 
+// 对 redirect=true 的位置探测最终直链；只有确实发生跳转才返回成功。
+// 返回的错误只用于日志/回退，不会直接变成客户端响应。
+Result<std::string> resolve_redirect_url(const StorageTarget& target, const std::string& key) {
+  auto storage = Storage::create(storage_options_for(target), AppContext::instance().webdav);
+  if (!storage) {
+    return storage.error();
+  }
+  auto joined = build_storage_path(target.base_path, key);
+  if (!joined) {
+    return joined.error();
+  }
+  const std::string url = cat(target.root_url, *joined);
+  // redirect_target 只有在 libcurl 确实跟随过 3xx 时才返回成功；
+  // 不在这里比较 URL，避免百分号编码差异把「没跳转」误判成「跳转过」。
+  return (*storage)->redirect_target(url);
+}
+
 // 探测一条位置：打开 + 读首块（最多 want 字节），把结论交给竞速状态并记账。
 // 不取消：即使别人已经赢了，也跑完这一小段以判断该位置是否有效。
 void probe_location(const std::shared_ptr<RaceState>& state, const std::shared_ptr<DbPool>& pool,
@@ -344,7 +361,36 @@ void EntityController::content(const drogon::HttpRequestPtr& req,
         resp = error_response(
             err(ErrorCode::NotFound, "实体不存在或没有可用位置", "", entity_id));
       } else {
-        const std::string ctype = content_type_for(locations->front().mime_type);
+        std::string redirect_url;
+        std::string redirect_detail;
+        for (const auto& loc : *locations) {
+          auto target = make_storage_target(loc.storage_id, loc.storage_name, loc.storage_type,
+                                            loc.storage_endpoint, loc.storage_config_json);
+          if (!target) {
+            redirect_detail = target.error().message;
+            continue;
+          }
+          if (!target->redirect) {
+            continue;
+          }
+          auto effective = resolve_redirect_url(*target, loc.key);
+          if (!effective) {
+            redirect_detail = effective.error().message;
+            continue;
+          }
+          redirect_url = *effective;
+          break;
+        }
+
+        if (!redirect_url.empty()) {
+          resp = drogon::HttpResponse::newHttpResponse();
+          resp->setStatusCode(drogon::k302Found);
+          resp->addHeader("Location", redirect_url);
+          resp->addHeader("Cache-Control", "no-store");
+          resp->addHeader("Accept-Ranges", "bytes");
+          LOG_INFO << cat("redirect content: ", entity_id, " -> ", redirect_url);
+        } else {
+          const std::string ctype = content_type_for(locations->front().mime_type);
         const std::int64_t size = locations->front().size;
         const ByteRange range = parse_range(range_header, size);
 
@@ -451,6 +497,7 @@ void EntityController::content(const drogon::HttpRequestPtr& req,
               resp = error_response(err(ErrorCode::Network, "所有位置都读取失败", detail,
                                         cat("GET /api/entities/", entity_id, "/content")));
             }
+          }
           }
         }
       }
