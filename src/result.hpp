@@ -21,6 +21,7 @@ enum class ErrorCode {
   Postgres,        // 远端 PostgreSQL
   Io,              // 本地文件读写
   Busy,            // 资源暂时不足，可重试（如任务队列已满）
+  NotSupported,    // 源类型不支持该能力
   Internal,        // 其它未分类
 };
 

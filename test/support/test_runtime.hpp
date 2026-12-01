@@ -13,6 +13,7 @@ namespace sb {
 class IDatabase;
 class JobWorker;
 class DbPool;
+class StorageRegistry;
 } // namespace sb
 
 namespace sb::test {
@@ -33,6 +34,7 @@ public:
 
   MockDatabase& db();
   MockWebDav& webdav();
+  StorageRegistry& registry();
   int port() const { return port_; }
 
   // 验证并清空上个用例的 EXPECT_CALL，再安装安全的默认动作。
@@ -45,6 +47,7 @@ private:
 
   MockDatabase* db_ = nullptr;
   std::shared_ptr<MockWebDav> webdav_;
+  std::shared_ptr<StorageRegistry> registry_;
   std::shared_ptr<DbPool> pool_;
   std::unique_ptr<JobWorker> jobs_;
   std::thread server_thread_;

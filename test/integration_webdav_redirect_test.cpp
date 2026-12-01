@@ -1,4 +1,4 @@
-#include "webdav.hpp"
+#include "storage/webdav/transport.hpp"
 
 #include <gtest/gtest.h>
 
@@ -14,7 +14,7 @@
 #include <string>
 #include <thread>
 
-namespace sb::webdav {
+namespace sb::storage::webdav {
 namespace {
 
 // 只实现 302 -> 200 和单段 Range 的最小 HTTP 服务，用来测真实 openStream。
@@ -216,4 +216,4 @@ TEST(IntegrationWebdavRedirect, SupportsRangeAfterDirect200) {
 }
 
 } // namespace
-} // namespace sb::webdav
+} // namespace sb::storage::webdav

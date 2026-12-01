@@ -20,6 +20,8 @@ drogon::HttpStatusCode status_for(ErrorCode code) {
     return drogon::k409Conflict;
   case ErrorCode::Busy:
     return drogon::k429TooManyRequests;
+  case ErrorCode::NotSupported:
+    return drogon::k501NotImplemented;
   case ErrorCode::Config:
   case ErrorCode::Network:
   case ErrorCode::Storage:

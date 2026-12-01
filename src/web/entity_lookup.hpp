@@ -1,8 +1,9 @@
 #pragma once
 
-#include "web/storage_target.hpp"
+#include "storage/source.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,8 +19,9 @@ struct LookupWalk {
   bool any_input_ok = false;                               // 至少有一个输入路径 stat 成功
 };
 
-// 在 target 上递归遍历 rel_paths：目录递归展开，文件直接算一条。
+// 在 source 上递归遍历 rel_paths：目录递归展开，文件直接算一条。
 // 8 个线程并发 PROPFIND，超过 10 秒就带着已收集的部分返回（后台线程自行退出）。
-LookupWalk walk_storage_paths(const StorageTarget& target, const std::vector<std::string>& rel_paths);
+LookupWalk walk_storage_paths(const std::shared_ptr<storage::IStorageSource>& source,
+                              const std::vector<std::string>& rel_paths);
 
 } // namespace sb::web

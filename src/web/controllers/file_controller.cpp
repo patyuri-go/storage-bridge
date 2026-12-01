@@ -2,11 +2,12 @@
 
 #include "pg_store.hpp"
 #include "scan_job.hpp"
-#include "storage.hpp"
+#include "storage/source.hpp"
+#include "storage_registry/storage_registry.hpp"
 #include "util.hpp"
 #include "web/app_context.hpp"
 #include "web/json_util.hpp"
-#include "web/storage_target.hpp"
+#include "web/storage_input.hpp"
 
 #include <json/json.h>
 
@@ -37,25 +38,20 @@ void FileController::list(const drogon::HttpRequestPtr& req,
     return;
   }
 
-  submit_reply(callback, [storage_id, req_path, rel = *rel_path](IDatabase& db) -> Result<Reply> {
-    auto target = load_storage_target(db, storage_id);
-    if (!target) {
-      return target.error();
+  submit_reply(callback, [storage_id, req_path, rel = *rel_path](IDatabase&) -> Result<Reply> {
+    auto source = AppContext::instance().registry->get(storage_id);
+    if (!source) {
+      return source.error();
     }
 
-    auto joined = build_storage_path(target->base_path, rel);
-    if (!joined) {
-      return joined.error();
+    auto* listable = dynamic_cast<storage::IListable*>(source->get());
+    if (listable == nullptr) {
+      return err(ErrorCode::NotSupported, "该存储库不支持列目录", "", storage_id);
     }
-    const std::string url = cat(target->root_url, *joined);
-
-    auto storage = Storage::create(storage_options_for(*target), AppContext::instance().webdav);
-    if (!storage) {
-      return storage.error();
-    }
+    auto* locatable = dynamic_cast<storage::ILocatable*>(source->get());
 
     std::vector<ObjectRef> refs;
-    Status listed = (*storage)->list(url, [&](const ObjectRef& ref) -> Status {
+    Status listed = listable->list(rel, [&](const ObjectRef& ref) -> Status {
       refs.push_back(ref);
       return {};
     });
@@ -75,9 +71,9 @@ void FileController::list(const drogon::HttpRequestPtr& req,
     for (const auto& ref : refs) {
       Json::Value e(Json::objectValue);
       e["name"] = ref.name;
-      e["path"] = cat(*joined, ref.name);
+      e["path"] = locatable != nullptr ? locatable->display_path(ref.key) : ref.key;
       e["rel_path"] = join_key(rel, ref.name);
-      e["uri"] = ref.uri;
+      e["uri"] = locatable != nullptr ? locatable->uri(ref.key) : "";
       e["size"] = static_cast<Json::Int64>(ref.size);
       e["mtime"] = static_cast<Json::Int64>(ref.mtime);
       e["is_dir"] = ref.is_dir;
@@ -86,11 +82,11 @@ void FileController::list(const drogon::HttpRequestPtr& req,
 
     Json::Value body(Json::objectValue);
     body["storage_id"] = storage_id;
-    body["name"] = target->name;
-    body["base_path"] = target->base_path;
+    body["name"] = source->get()->name();
+    body["base_path"] = locatable != nullptr ? locatable->display_path("/") : "";
     body["path"] = req_path;
     body["rel_path"] = rel;
-    body["uri"] = url;
+    body["uri"] = locatable != nullptr ? locatable->uri(rel) : "";
     body["count"] = static_cast<Json::UInt64>(refs.size());
     body["entries"] = entries;
     return Reply{drogon::k200OK, body};

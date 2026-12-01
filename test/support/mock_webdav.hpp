@@ -1,6 +1,6 @@
 #pragma once
 
-#include "webdav.hpp"
+#include "storage/webdav/transport.hpp"
 
 #include <gmock/gmock.h>
 
@@ -8,6 +8,8 @@
 #include <vector>
 
 namespace sb::test {
+
+namespace webdav = storage::webdav;
 
 class MockWebDav : public webdav::IWebDavClient {
 public:

@@ -3,6 +3,9 @@
 #include "support/json_helpers.hpp"
 #include "support/mock_database.hpp"
 
+#include "storage/source.hpp"
+#include "storage_registry/storage_registry.hpp"
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -135,6 +138,10 @@ TEST_F(IntegrationTest, UpsertCreatesStorage) {
   EXPECT_TRUE(body["config"]["has_password"].asBool());
   EXPECT_TRUE(body["config"]["redirect"].asBool());
   EXPECT_FALSE(body["config"].isMember("password"));
+
+  auto source = runtime().registry().get("new-id");
+  ASSERT_TRUE(source.ok());
+  EXPECT_EQ((*source)->name(), "新库");
 }
 
 TEST_F(IntegrationTest, UpsertRejectsInvalidRedirect) {

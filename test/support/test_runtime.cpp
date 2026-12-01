@@ -2,6 +2,8 @@
 
 #include "job_worker.hpp"
 #include "pg_store.hpp"
+#include "storage/webdav/factory.hpp"
+#include "storage_registry/storage_registry.hpp"
 #include "support/http_client.hpp"
 #include "support/mock_database.hpp"
 #include "support/mock_webdav.hpp"
@@ -92,6 +94,9 @@ void TestRuntime::reset_mocks() {
   if (webdav_ != nullptr) {
     testing::Mock::VerifyAndClear(webdav_.get());
   }
+  if (registry_ != nullptr) {
+    registry_->clear();
+  }
   install_defaults();
 }
 
@@ -140,6 +145,9 @@ Status TestRuntime::start() {
   opts.install_signal_handlers = false;
 
   web::AppContext::instance().webdav = webdav_;
+  registry_ = std::make_shared<StorageRegistry>(
+      std::make_shared<webdav::WebDavSourceFactory>(webdav_));
+  web::AppContext::instance().registry = registry_;
 
   serve_returned_ = false;
   serve_error_.clear();
@@ -194,6 +202,8 @@ void TestRuntime::stop() {
   web::AppContext::instance().db.reset();
   web::AppContext::instance().jobs = nullptr;
   web::AppContext::instance().webdav.reset();
+  web::AppContext::instance().registry.reset();
+  registry_.reset();
   webdav_.reset();
   db_ = nullptr;
   started_ = false;
@@ -202,5 +212,7 @@ void TestRuntime::stop() {
 MockDatabase& TestRuntime::db() { return *db_; }
 
 MockWebDav& TestRuntime::webdav() { return *webdav_; }
+
+StorageRegistry& TestRuntime::registry() { return *registry_; }
 
 } // namespace sb::test

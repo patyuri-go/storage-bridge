@@ -1,9 +1,13 @@
 #include "web/controllers/storage_controller.hpp"
 
 #include "pg_store.hpp"
+#include "storage/spec.hpp"
+#include "storage/webdav/config.hpp"
+#include "storage_registry/storage_registry.hpp"
 #include "util.hpp"
+#include "web/app_context.hpp"
 #include "web/json_util.hpp"
-#include "web/storage_target.hpp"
+#include "web/storage_input.hpp"
 
 #include <json/json.h>
 
@@ -159,7 +163,7 @@ void StorageController::upsert(const drogon::HttpRequestPtr& req,
                                 "params.endpoint 必填（ip:port 或域名）")));
     return;
   }
-  auto endpoint = normalize_endpoint(params["endpoint"].asString());
+  auto endpoint = storage::webdav::normalize_endpoint(params["endpoint"].asString());
   if (!endpoint) {
     callback(error_response(endpoint.error()));
     return;
@@ -179,47 +183,23 @@ void StorageController::upsert(const drogon::HttpRequestPtr& req,
     return;
   }
 
-  // config：WebDAV 目前只认 username / password / base_path
+  // config：WebDAV 目前只认 username / password / base_path / redirect
   if (!params.isMember("config") || !params["config"].isObject()) {
     callback(error_response(err(ErrorCode::InvalidArgument,
                                 "params.config 必填（对象：username/password/base_path）")));
     return;
   }
-  const Json::Value& cfg = params["config"];
-  for (const char* key : {"username", "password", "base_path"}) {
-    if (!cfg.isMember(key) || !cfg[key].isString()) {
-      callback(error_response(
-          err(ErrorCode::InvalidArgument, cat("params.config.", key, " 必填（string）"))));
-      return;
-    }
-  }
-  const std::string username = trim(cfg["username"].asString());
-  const std::string password = cfg["password"].asString();
-  if (username.empty()) {
-    callback(error_response(err(ErrorCode::InvalidArgument, "params.config.username 不能为空")));
+  auto config = storage::webdav::parse_config(params["config"]);
+  if (!config) {
+    callback(error_response(config.error()));
     return;
-  }
-  auto base_path = normalize_base_path(cfg["base_path"].asString());
-  if (!base_path) {
-    callback(error_response(base_path.error()));
-    return;
-  }
-
-  bool redirect = false;
-  if (cfg.isMember("redirect") && !cfg["redirect"].isNull()) {
-    if (!cfg["redirect"].isBool()) {
-      callback(error_response(
-          err(ErrorCode::InvalidArgument, "params.config.redirect 必须是布尔值")));
-      return;
-    }
-    redirect = cfg["redirect"].asBool();
   }
 
   Json::Value cfg_out(Json::objectValue);
-  cfg_out["username"] = username;
-  cfg_out["password"] = password;
-  cfg_out["base_path"] = *base_path;
-  cfg_out["redirect"] = redirect;
+  cfg_out["username"] = config->username;
+  cfg_out["password"] = config->password;
+  cfg_out["base_path"] = config->base_path;
+  cfg_out["redirect"] = config->redirect;
   in.config_json = compact(cfg_out).asString();
 
   submit_reply(callback, [in, create](IDatabase& db) -> Result<Reply> {
@@ -241,6 +221,19 @@ void StorageController::upsert(const drogon::HttpRequestPtr& req,
     rec.endpoint = in.endpoint;
     rec.state = in.state;
     rec.config_json = in.config_json;
+
+    storage::StorageSpec spec;
+    spec.storage_id = rec.storage_id;
+    spec.name = rec.name;
+    spec.type = rec.type;
+    spec.endpoint = rec.endpoint;
+    spec.config_json = rec.config_json;
+    spec.state = rec.state;
+    if (Status put = AppContext::instance().registry->put(spec); !put) {
+      LOG_ERROR << cat("存储库注册失败: ", rec.storage_id, ": ", put.error().message);
+      return err(ErrorCode::Internal, "存储库注册失败，请重启程序", put.error().message);
+    }
+
     Reply reply;
     reply.status = create ? drogon::k201Created : drogon::k200OK;
     reply.body = storage_record_json(rec);

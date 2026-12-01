@@ -1,11 +1,14 @@
 #include "web/bootstrap.hpp"
 
 #include "job_worker.hpp"
+#include "pg_store.hpp"
+#include "storage/webdav/factory.hpp"
+#include "storage_registry/storage_registry.hpp"
 #include "util.hpp"
 #include "web/app_context.hpp"
 #include "web/db_pool.hpp"
+#include "storage/webdav/transport.hpp"
 #include "web/json_util.hpp"
-#include "webdav.hpp"
 
 #include <drogon/drogon.h>
 #include <json/json.h>
@@ -18,6 +21,8 @@
 #include <utility>
 
 namespace sb::web {
+
+namespace webdav = storage::webdav;
 
 namespace {
 
@@ -73,6 +78,15 @@ Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& j
   ctx.web_root = opts.web_root;
   if (!ctx.webdav) {
     ctx.webdav = std::make_shared<webdav::CurlWebDavClient>();
+  }
+  if (!ctx.registry) {
+    ctx.registry = std::make_shared<StorageRegistry>(
+        std::make_shared<webdav::WebDavSourceFactory>(ctx.webdav));
+    Status loaded = ctx.db->submit(
+        [&ctx](IDatabase& db) { return ctx.registry->reload(db); }).get();
+    if (!loaded) {
+      return loaded.error();
+    }
   }
 
   std::error_code ec;

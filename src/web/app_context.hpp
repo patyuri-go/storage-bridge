@@ -7,10 +7,13 @@ namespace sb {
 
 class DbPool;
 class JobWorker;
+class StorageRegistry;
 
+namespace storage {
 namespace webdav {
 class IWebDavClient;
 }
+} // namespace storage
 
 namespace web {
 
@@ -23,7 +26,9 @@ struct AppContext {
   JobWorker* jobs = nullptr;
   std::string web_root;
   // 生产默认为 CurlWebDavClient；测试注入 MockWebDav。
-  std::shared_ptr<webdav::IWebDavClient> webdav;
+  std::shared_ptr<storage::webdav::IWebDavClient> webdav;
+  // 按 storage_id 缓存已构建的源对象；serve() 未注入时启动阶段从数据库构建。
+  std::shared_ptr<StorageRegistry> registry;
 
   static AppContext& instance();
 };

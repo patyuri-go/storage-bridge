@@ -78,11 +78,11 @@ ScanFileJob::ScanFileJob(std::shared_ptr<const ScanContext> ctx, ObjectRef ref, 
     : ctx_(std::move(ctx)), ref_(std::move(ref)), key_(std::move(key)) {}
 
 std::string ScanFileJob::label() const {
-  return cat("scan-file ", redact_uri(ref_.uri));
+  return cat("scan-file ", redact_uri(ref_.key));
 }
 
 Status ScanFileJob::run(JobWorker& worker) {
-  if (!ctx_ || !ctx_->storage) {
+  if (!ctx_ || !ctx_->source) {
     return err(ErrorCode::Internal, "扫描任务缺少 storage", "", label());
   }
   if (ctx_->db == nullptr) {
@@ -101,28 +101,36 @@ Status ScanFileJob::run(JobWorker& worker) {
     std::uint64_t size = ref_.size;
     if (size == 0) {
       // files 数组里显式给的文件没有 size（list 出来的才有），补一次 stat
-      auto info = ctx_->storage->stat(ref_.uri);
-      if (info && !info->is_dir) {
-        size = info->size;
+      auto* statable = dynamic_cast<storage::IStatable*>(ctx_->source.get());
+      if (statable != nullptr) {
+        auto info = statable->stat(ref_.key);
+        if (info && !info->is_dir) {
+          size = info->size;
+        }
       }
     }
     const std::string probe = two_level_key(key_);
     if (!probe.empty() && size > 0) {
       auto matched = ctx_->db->submit([this, &probe, size](IDatabase& db) {
-        return db.location_matches_size(ctx_->storage_id, probe, static_cast<long long>(size));
+        return db.location_matches_size(ctx_->source->id(), probe,
+                                        static_cast<long long>(size));
       }).get();
       if (!matched) {
         return matched.error();
       }
       if (*matched) {
         LOG_DEBUG << cat("job scan-file verify 命中，跳过: ", probe, " size=", std::to_string(size),
-                         " (", redact_uri(ref_.uri), ")");
+                         " (", redact_uri(ref_.key), ")");
         return {};
       }
     }
   }
 
-  auto reader = Reader::open(*ctx_->storage, ref_.uri);
+  auto* readable = dynamic_cast<storage::IReadable*>(ctx_->source.get());
+  if (readable == nullptr) {
+    return err(ErrorCode::NotSupported, "该存储库不支持读取文件", "", key_);
+  }
+  auto reader = readable->open(ref_.key);
   if (!reader) {
     return reader.error();
   }
@@ -160,14 +168,14 @@ Status ScanFileJob::run(JobWorker& worker) {
   }
 
   auto outcome = ctx_->db->submit([this, &hex, total](IDatabase& db) {
-    return db.record_file(ctx_->storage_id, key_, *hex, static_cast<long long>(total),
+    return db.record_file(ctx_->source->id(), key_, *hex, static_cast<long long>(total),
                           mime_type_for(key_));
   }).get();
   if (!outcome) {
     LOG_WARN << cat("job scan-file 添加失败: ", key_, " -> ", outcome.error().to_string());
   }
 
-  LOG_DEBUG << cat("job scan-file ", redact_uri(ref_.uri), " sha256=", *hex,
+  LOG_DEBUG << cat("job scan-file ", redact_uri(ref_.key), " sha256=", *hex,
                    " size=", std::to_string(total), " -> ",
                    to_string(outcome ? outcome->action : LocationAction::Skipped));
   return {};
@@ -176,28 +184,32 @@ Status ScanFileJob::run(JobWorker& worker) {
 // ---------------------------------------------------------------------------
 // ScanFolderJob
 
-ScanFolderJob::ScanFolderJob(std::shared_ptr<const ScanContext> ctx, std::string folder_uri,
-                             std::string folder_key)
-    : ctx_(std::move(ctx)), uri_(normalize_uri(folder_uri)), key_(std::move(folder_key)) {}
+ScanFolderJob::ScanFolderJob(std::shared_ptr<const ScanContext> ctx, std::string folder_key)
+    : ctx_(std::move(ctx)), key_(std::move(folder_key)) {}
 
 std::string ScanFolderJob::label() const {
-  return cat("scan-folder ", redact_uri(uri_));
+  return cat("scan-folder ", redact_uri(key_));
 }
 
 Status ScanFolderJob::run(JobWorker& worker) {
   yield_ = false;
-  if (!ctx_ || !ctx_->storage) {
+  if (!ctx_ || !ctx_->source) {
     return err(ErrorCode::Internal, "扫描任务缺少 storage", "", label());
   }
   if (worker.cancelled()) {
     return {};
   }
 
+  auto* listable = dynamic_cast<storage::IListable*>(ctx_->source.get());
+  if (listable == nullptr) {
+    return err(ErrorCode::NotSupported, "该存储库不支持列目录", "", key_);
+  }
+
   // 第一步：只列一次目录，结果留在 pending_
   if (!listed_) {
     pending_.clear();
     cursor_ = 0;
-    Status listed = ctx_->storage->list(uri_, [this](const ObjectRef& ref) -> Status {
+    Status listed = listable->list(key_, [this](const ObjectRef& ref) -> Status {
       if (!ref.name.empty()) {
         pending_.push_back(ref);
       }
@@ -208,7 +220,7 @@ Status ScanFolderJob::run(JobWorker& worker) {
     }
     listed_ = true;
     if (pending_.empty()) {
-      LOG_DEBUG << cat("job scan-folder ", redact_uri(uri_), " -> 0 files, 0 dirs");
+      LOG_DEBUG << cat("job scan-folder ", redact_uri(key_), " -> 0 files, 0 dirs");
     }
   }
 
@@ -217,7 +229,7 @@ Status ScanFolderJob::run(JobWorker& worker) {
   }
 
   if (cursor_ >= pending_.size()) {
-    LOG_DEBUG << cat("job scan-folder ", redact_uri(uri_), " -> ", std::to_string(files_),
+    LOG_DEBUG << cat("job scan-folder ", redact_uri(key_), " -> ", std::to_string(files_),
                      " files, ", std::to_string(dirs_), " dirs");
     return {};
   }
@@ -225,8 +237,9 @@ Status ScanFolderJob::run(JobWorker& worker) {
   // 第二步：一次只提交一个子任务
   const ObjectRef ref = pending_[cursor_];
   const std::string child_key = join_key(key_, ref.name);
-  Result<std::unique_ptr<Job>> child = ref.is_dir ? make_scan_folder_job(ctx_, ref.uri, child_key)
-                                                  : make_scan_file_job(ctx_, ref.uri, child_key);
+  Result<std::unique_ptr<Job>> child = ref.is_dir
+                                           ? make_scan_folder_job(ctx_, child_key)
+                                           : make_scan_file_job(ctx_, ref, child_key);
   if (!child) {
     // 单个子项建不出来（基本不会发生）就跳过它，别让整个目录失败
     LOG_WARN << cat("job scan-folder 跳过子项 ", child_key, ": ", child.error().to_string());
@@ -265,44 +278,28 @@ Status ScanFolderJob::run(JobWorker& worker) {
 // 入口
 
 Result<std::unique_ptr<Job>> make_scan_folder_job(std::shared_ptr<const ScanContext> ctx,
-                                                  std::string folder_uri, std::string folder_key) {
-  if (!ctx || !ctx->storage) {
-    return err(ErrorCode::InvalidArgument, "ScanContext.storage 不能为空");
-  }
-  std::string uri = trim(std::move(folder_uri));
-  if (uri.empty()) {
-    return err(ErrorCode::InvalidArgument, "folder_uri 不能为空");
-  }
-  if (uri.find("://") == std::string::npos) {
-    return err(ErrorCode::InvalidArgument, "folder_uri 需要完整 URL（含 scheme）", "", uri);
+                                                  std::string folder_key) {
+  if (!ctx || !ctx->source) {
+    return err(ErrorCode::InvalidArgument, "ScanContext.source 不能为空");
   }
   std::string key = trim(std::move(folder_key));
   if (key.empty()) {
     return err(ErrorCode::InvalidArgument, "folder_key 不能为空");
   }
-  return std::unique_ptr<Job>(new ScanFolderJob(std::move(ctx), std::move(uri), std::move(key)));
+  return std::unique_ptr<Job>(new ScanFolderJob(std::move(ctx), std::move(key)));
 }
 
 Result<std::unique_ptr<Job>> make_scan_file_job(std::shared_ptr<const ScanContext> ctx,
-                                                std::string file_uri, std::string file_key) {
-  if (!ctx || !ctx->storage) {
-    return err(ErrorCode::InvalidArgument, "ScanContext.storage 不能为空");
+                                                ObjectRef ref, std::string file_key) {
+  if (!ctx || !ctx->source) {
+    return err(ErrorCode::InvalidArgument, "ScanContext.source 不能为空");
   }
-  std::string uri = trim(std::move(file_uri));
-  if (uri.empty()) {
-    return err(ErrorCode::InvalidArgument, "file_uri 不能为空");
-  }
-  if (uri.find("://") == std::string::npos) {
-    return err(ErrorCode::InvalidArgument, "file_uri 需要完整 URL（含 scheme）", "", uri);
-  }
-
-  ObjectRef ref;
-  ref.uri = normalize_uri(uri);
-  ref.name = basename_of(uri);
-  ref.is_dir = false;
 
   std::string key = trim(std::move(file_key));
   if (key.empty()) {
+    if (ref.name.empty()) {
+      return err(ErrorCode::InvalidArgument, "file_key 不能为空");
+    }
     key = cat("/", ref.name);
   }
   return std::unique_ptr<Job>(new ScanFileJob(std::move(ctx), std::move(ref), std::move(key)));

@@ -24,6 +24,8 @@ const char* to_string(ErrorCode code) noexcept {
     return "postgres";
   case ErrorCode::Io:
     return "io";
+  case ErrorCode::NotSupported:
+    return "not_supported";
   case ErrorCode::Internal:
     return "internal";
   }

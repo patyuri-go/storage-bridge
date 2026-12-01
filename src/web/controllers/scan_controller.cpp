@@ -3,11 +3,12 @@
 #include "job_worker.hpp"
 #include "pg_store.hpp"
 #include "scan_job.hpp"
-#include "storage.hpp"
+#include "storage/source.hpp"
+#include "storage_registry/storage_registry.hpp"
 #include "util.hpp"
 #include "web/app_context.hpp"
 #include "web/json_util.hpp"
-#include "web/storage_target.hpp"
+#include "web/storage_input.hpp"
 
 #include <json/json.h>
 
@@ -105,46 +106,38 @@ void ScanController::create(const drogon::HttpRequestPtr& req,
 
   submit_reply(callback,
                [storage_id, files = std::move(*files), folders = std::move(*folders), mode,
-                jobs](IDatabase& db) -> Result<Reply> {
-                 auto target = load_storage_target(db, storage_id);
-                 if (!target) {
-                   return target.error();
+                jobs](IDatabase&) -> Result<Reply> {
+                 auto source = AppContext::instance().registry->get(storage_id);
+                 if (!source) {
+                   return source.error();
                  }
-
-                 auto storage = Storage::create(storage_options_for(*target), AppContext::instance().webdav);
-                 if (!storage) {
-                   return storage.error();
+                 auto* listable = dynamic_cast<storage::IListable*>(source->get());
+                 auto* statable = dynamic_cast<storage::IStatable*>(source->get());
+                 auto* readable = dynamic_cast<storage::IReadable*>(source->get());
+                 if (listable == nullptr || statable == nullptr || readable == nullptr) {
+                   return err(ErrorCode::NotSupported, "该存储库不支持扫描", "", storage_id);
                  }
 
                  auto ctx = std::make_shared<ScanContext>();
-                 ctx->storage = std::shared_ptr<Storage>(std::move(*storage));
-                 ctx->storage_id = storage_id;
+                 ctx->source = *source;
                  ctx->db = AppContext::instance().db.get();
                  ctx->mode = mode;
 
                  // 先把所有目标都校验/建好，避免提交到一半才发现某个路径非法
                  std::vector<std::unique_ptr<Job>> built;
                  for (const std::string& rel : folders) {
-                   auto joined = build_storage_path(target->base_path, rel);
-                   if (!joined) {
-                     return joined.error();
-                   }
-                   auto job = make_scan_folder_job(ctx, cat(target->root_url, *joined), rel);
+                   auto job = make_scan_folder_job(ctx, rel);
                    if (!job) {
                      return job.error();
                    }
                    built.push_back(std::move(*job));
                  }
                  for (const std::string& rel : files) {
-                   auto joined = build_storage_path(target->base_path, rel);
-                   if (!joined) {
-                     return joined.error();
-                   }
-                   std::string url = cat(target->root_url, *joined);
-                   while (!url.empty() && url.back() == '/') {
-                     url.pop_back();
-                   }
-                   auto job = make_scan_file_job(ctx, url, rel);
+                   ObjectRef ref;
+                   ref.key = rel;
+                   ref.name = basename_of(rel);
+                   ref.is_dir = false;
+                   auto job = make_scan_file_job(ctx, std::move(ref), rel);
                    if (!job) {
                      return job.error();
                    }
@@ -166,7 +159,7 @@ void ScanController::create(const drogon::HttpRequestPtr& req,
                    ++queued;
                  }
 
-                 LOG_INFO << cat("scan accepted: storage=", target->name, " (", storage_id,
+                 LOG_INFO << cat("scan accepted: storage=", source->get()->name(), " (", storage_id,
                                  ") queued=", std::to_string(queued), " mode=", to_string(mode));
 
                  Json::Value body(Json::objectValue);

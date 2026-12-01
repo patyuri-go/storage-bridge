@@ -17,7 +17,7 @@
 // 在 libcurl 后端上也完全无效（既不预先发 Authorization 也不做 401 重试）。
 // 因此 PROPFIND/GET 全部由本文件基于 libcurl 实现。
 
-namespace sb::webdav {
+namespace sb::storage::webdav {
 
 // 解析后的 WebDAV URL（支持在配置里指定子路径作为媒体库根）
 struct Url {
@@ -136,4 +136,4 @@ struct Resource {
 // 解析 PROPFIND 207 XML 响应
 std::vector<Resource> parsePropfind(const std::string& xml);
 
-} // namespace sb::webdav
+} // namespace sb::storage::webdav

@@ -287,28 +287,20 @@ Result<std::vector<EntityLocation>> PgStore::list_entity_locations(const std::st
     std::vector<EntityLocation> out;
     EntityLocation loc;
     soci::indicator mime_ind = soci::i_null;
-    soci::indicator cfg_ind = soci::i_null;
     soci::statement st =
         (db_->prepare << "select e.entity_id::text, e.sha256, e.size, e.mime_type, "
-                         "l.storage_id::text, l.key, "
-                         "s.name, s.type, s.endpoint, CAST(s.config AS text), s.state "
+                         "l.storage_id::text, l.key "
                          "from entities e "
                          "join entity_locations l on l.entity_id = e.entity_id "
-                         "join storage_nodes s on s.storage_id = l.storage_id "
                          "where e.entity_id = CAST(:id AS uuid) "
-                         "order by s.name, l.key",
+                         "order by l.storage_id, l.key",
          soci::into(loc.entity_id), soci::into(loc.sha256), soci::into(loc.size),
          soci::into(loc.mime_type, mime_ind), soci::into(loc.storage_id), soci::into(loc.key),
-         soci::into(loc.storage_name), soci::into(loc.storage_type), soci::into(loc.storage_endpoint),
-         soci::into(loc.storage_config_json, cfg_ind), soci::into(loc.storage_state),
          soci::use(entity_id));
     st.execute(false);
     while (st.fetch()) {
       if (mime_ind != soci::i_ok) {
         loc.mime_type.clear();
-      }
-      if (cfg_ind != soci::i_ok) {
-        loc.storage_config_json = "{}";
       }
       out.push_back(loc);
     }

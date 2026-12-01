@@ -1,7 +1,7 @@
 #pragma once
 
 #include "job.hpp"
-#include "storage.hpp"
+#include "storage/source.hpp"
 #include "web/db_pool.hpp"
 
 #include <cstdint>
@@ -19,10 +19,9 @@ enum class ScanMode { Full, Verify };
 
 const char* to_string(ScanMode mode);
 
-// 一次扫描任务的共享上下文。storage 由 context 持有，所有子任务复用。
+// 一次扫描任务的共享上下文。source 由 context 持有，所有子任务复用。
 struct ScanContext {
-  std::shared_ptr<Storage> storage;
-  std::string storage_id;
+  std::shared_ptr<storage::IStorageSource> source;
   DbPool* db = nullptr; // 数据库连接池，不能为空
   ScanMode mode = ScanMode::Full;
 };
@@ -61,9 +60,8 @@ private:
 // 下次调度再试同一项。
 class ScanFolderJob : public Job {
 public:
-  // folder_uri 需要完整 URL（例如 http://host:5005/dav/a/），内部会 normalize
-  ScanFolderJob(std::shared_ptr<const ScanContext> ctx, std::string folder_uri,
-                std::string folder_key);
+  // folder_key 是相对存储根的规范化 key（以 / 开头、无尾斜杠）。
+  ScanFolderJob(std::shared_ptr<const ScanContext> ctx, std::string folder_key);
 
   JobKind kind() const override {
     return JobKind::ScanFolder;
@@ -76,7 +74,6 @@ public:
 
 private:
   std::shared_ptr<const ScanContext> ctx_;
-  std::string uri_;
   std::string key_;
 
   bool listed_ = false;            // 是否已经列过目录
@@ -89,10 +86,10 @@ private:
 
 // 入口：校验并创建根扫描任务
 Result<std::unique_ptr<Job>> make_scan_folder_job(std::shared_ptr<const ScanContext> ctx,
-                                                  std::string folder_uri, std::string folder_key);
+                                                  std::string folder_key);
 
-// 入口：为一个已经确定的文件创建任务（key 为空时按 uri 最后一段兜底）
+// 入口：为一个已经确定的文件创建任务（key 为空时按 ref.name 兜底）
 Result<std::unique_ptr<Job>> make_scan_file_job(std::shared_ptr<const ScanContext> ctx,
-                                                std::string file_uri, std::string file_key);
+                                                ObjectRef ref, std::string file_key);
 
 } // namespace sb

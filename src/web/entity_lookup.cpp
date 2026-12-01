@@ -1,9 +1,8 @@
 #include "web/entity_lookup.hpp"
 
 #include "scan_job.hpp"
-#include "storage.hpp"
+#include "storage/source.hpp"
 #include "util.hpp"
-#include "web/app_context.hpp"
 
 #include <trantor/utils/Logger.h>
 
@@ -30,7 +29,7 @@ constexpr std::size_t kMaxErrors = 20;
 struct Task {
   bool is_stat = false;
   std::string rel;
-  std::string url;
+  std::string key;
 };
 
 struct WalkState {
@@ -51,26 +50,27 @@ std::string error_text(const Error& e) {
   return cat(e.message, " (", e.detail, ")");
 }
 
-// 拼到 base_path 下的完整 URL；不加尾斜杠（文件带尾斜杠有些服务端会 404）
-std::string input_url(const StorageTarget& target, const std::string& rel) {
-  if (rel == "/" || rel.empty()) {
-    return cat(target.root_url, target.base_path);
-  }
-  return cat(target.root_url, target.base_path, rel.substr(1));
-}
-
 // 调用方必须持有 state.mu
 void add_error(WalkState& st, const std::string& rel, const Error& e) {
   st.errors.emplace_back(rel, error_text(e));
 }
 
-void run_task(const std::shared_ptr<Storage>& storage, const std::shared_ptr<WalkState>& state,
-              const Task& task) {
+void run_task(const std::shared_ptr<storage::IStorageSource>& source,
+              const std::shared_ptr<WalkState>& state, const Task& task) {
   if (task.is_stat) {
-    auto info = storage->stat(task.url);
+    auto* statable = dynamic_cast<storage::IStatable*>(source.get());
+    if (statable == nullptr) {
+      std::lock_guard<std::mutex> lock(state->mu);
+      add_error(*state, task.rel,
+                err(ErrorCode::NotSupported, "该存储库不支持 stat", "", task.key));
+      return;
+    }
+    auto info = statable->stat(task.key);
     if (!info) {
-      // 有的服务端要求目录 URL 带尾斜杠，失败后补一个再试
-      info = storage->stat(cat(task.url, "/"));
+      // 有的服务端要求目录 key 带尾斜杠，失败后补一个再试
+      if (task.key != "/") {
+        info = statable->stat(cat(task.key, "/"));
+      }
       if (!info) {
         std::lock_guard<std::mutex> lock(state->mu);
         add_error(*state, task.rel, info.error());
@@ -84,19 +84,27 @@ void run_task(const std::shared_ptr<Storage>& storage, const std::shared_ptr<Wal
       state->files.insert(task.rel); // 输入本身就是文件
       return;
     }
-    state->queue.push_back(Task{false, task.rel, task.url});
+    state->queue.push_back(Task{false, task.rel, task.key});
+    return;
+  }
+
+  auto* listable = dynamic_cast<storage::IListable*>(source.get());
+  if (listable == nullptr) {
+    std::lock_guard<std::mutex> lock(state->mu);
+    add_error(*state, task.rel,
+              err(ErrorCode::NotSupported, "该存储库不支持列目录", "", task.key));
     return;
   }
 
   std::vector<Task> dirs;
   std::set<std::string> files;
-  Status listed = storage->list(task.url, [&](const ObjectRef& ref) -> Status {
+  Status listed = listable->list(task.key, [&](const ObjectRef& ref) -> Status {
     if (ref.name.empty()) {
       return {};
     }
     const std::string key = join_key(task.rel, ref.name);
     if (ref.is_dir) {
-      dirs.push_back(Task{false, key, ref.uri});
+      dirs.push_back(Task{false, key, ref.key});
     } else {
       files.insert(key);
     }
@@ -115,7 +123,8 @@ void run_task(const std::shared_ptr<Storage>& storage, const std::shared_ptr<Wal
 
 // 空闲判定：队列空且没有在跑的任务。push 都发生在 active-- 之前，
 // 所以不会出现「队列空、active==0，但还有活没入队」的窗口。
-void worker_loop(const std::shared_ptr<Storage>& storage, const std::shared_ptr<WalkState>& state) {
+void worker_loop(const std::shared_ptr<storage::IStorageSource>& source,
+                 const std::shared_ptr<WalkState>& state) {
   for (;;) {
     Task task;
     {
@@ -132,7 +141,7 @@ void worker_loop(const std::shared_ptr<Storage>& storage, const std::shared_ptr<
     }
 
     try {
-      run_task(storage, state, task);
+      run_task(source, state, task);
     } catch (const std::exception& e) {
       std::lock_guard<std::mutex> lock(state->mu);
       add_error(*state, task.rel, err(ErrorCode::Internal, "遍历异常", e.what()));
@@ -151,32 +160,32 @@ void worker_loop(const std::shared_ptr<Storage>& storage, const std::shared_ptr<
 
 } // namespace
 
-LookupWalk walk_storage_paths(const StorageTarget& target,
+LookupWalk walk_storage_paths(const std::shared_ptr<storage::IStorageSource>& source,
                               const std::vector<std::string>& rel_paths) {
   LookupWalk out;
 
-  StorageOptions opts = storage_options_for(target);
-  // 兜底：卡住的 PROPFIND 最多再拖 10 秒（默认是 60 秒）
-  opts.timeout = static_cast<int>(kLookupDeadline.count());
-
-  auto storage = Storage::create(opts, AppContext::instance().webdav);
-  if (!storage) {
-    out.errors.emplace_back("/", error_text(storage.error()));
+  if (!source) {
+    out.errors.emplace_back("/", "存储库为空");
     out.error_count = 1;
     return out;
   }
-  std::shared_ptr<Storage> shared(std::move(*storage));
+  if (dynamic_cast<storage::IStatable*>(source.get()) == nullptr ||
+      dynamic_cast<storage::IListable*>(source.get()) == nullptr) {
+    out.errors.emplace_back("/", "该存储库不支持路径遍历");
+    out.error_count = 1;
+    return out;
+  }
 
   auto state = std::make_shared<WalkState>();
   for (const auto& rel : rel_paths) {
-    state->queue.push_back(Task{true, rel, input_url(target, rel)});
+    state->queue.push_back(Task{true, rel, rel});
   }
 
   std::vector<std::thread> workers;
   workers.reserve(kLookupThreads);
   for (int i = 0; i < kLookupThreads; ++i) {
     try {
-      workers.emplace_back(worker_loop, shared, state);
+      workers.emplace_back(worker_loop, source, state);
     } catch (const std::exception& e) {
       LOG_WARN << cat("lookup worker 创建失败: ", e.what());
     }

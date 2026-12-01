@@ -14,7 +14,7 @@ template <typename... Args> inline std::string cat(Args&&... args) {
 // -----------------------------------------------------------------------------
 // types
 struct ObjectRef {
-  std::string uri;  // normalized, no query string
+  std::string key;  // 存储根相对路径：以 / 开头、无尾斜杠，根为 "/"
   std::string name; // last path segment (basename)
   std::uint64_t size = 0;
   std::int64_t mtime = 0; // epoch seconds, 0 = unknown

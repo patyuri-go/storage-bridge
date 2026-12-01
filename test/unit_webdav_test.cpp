@@ -1,12 +1,12 @@
+#include "storage/webdav/transport.hpp"
 #include "support/assertions.hpp"
-#include "webdav.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <string>
 
-namespace sb::webdav {
+namespace sb::storage::webdav {
 namespace {
 
 TEST(UnitWebdav, IsWebdavUrl) {
@@ -120,4 +120,4 @@ TEST(UnitWebdav, ParsePropfindIgnoresResponseWithoutHref) {
 }
 
 } // namespace
-} // namespace sb::webdav
+} // namespace sb::storage::webdav

@@ -1,4 +1,4 @@
-#include "webdav.hpp"
+#include "storage/webdav/transport.hpp"
 
 #include "util.hpp"
 
@@ -12,7 +12,7 @@
 #include <memory>
 #include <utility>
 
-namespace sb::webdav {
+namespace sb::storage::webdav {
 
 namespace {
 
@@ -628,4 +628,4 @@ std::vector<Resource> parsePropfind(const std::string& xml) {
   return out;
 }
 
-} // namespace sb::webdav
+} // namespace sb::storage::webdav

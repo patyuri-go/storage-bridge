@@ -38,15 +38,19 @@ add_library(storage_bridge_core STATIC
   src/job_worker.cpp
   src/scan_job.cpp
   src/hasher.cpp
-  src/storage.cpp
-  src/webdav.cpp
+  src/storage/adapters.cpp
+  src/storage/webdav/config.cpp
+  src/storage/webdav/factory.cpp
+  src/storage/webdav/source.cpp
+  src/storage/webdav/transport.cpp
+  src/storage_registry/storage_registry.cpp
   src/config.cpp
   src/pg_store.cpp
   src/web/app_context.cpp
   src/web/db_pool.cpp
   src/web/entity_lookup.cpp
   src/web/json_util.cpp
-  src/web/storage_target.cpp)
+  src/web/storage_input.cpp)
 target_include_directories(storage_bridge_core PUBLIC src)
 target_link_libraries(storage_bridge_core PUBLIC
   Drogon::Drogon

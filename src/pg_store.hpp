@@ -47,14 +47,7 @@ struct EntityLocation {
   long long size = 0;
   std::string mime_type;
   std::string storage_id;
-  std::string key; // 相对 base_path 的路径
-
-  // 所属存储节点（下载时不再回查 storage_nodes）
-  std::string storage_name;
-  std::string storage_type;
-  std::string storage_endpoint;
-  std::string storage_config_json;
-  std::string storage_state;
+  std::string key; // 相对 base_path 的路径；存储节点信息问注册表
 };
 
 // 哈希模式下，一个文件的「库内记录」判定结果
