@@ -1,3 +1,4 @@
+#include "storage/webdav/factory.hpp"
 #include "storage/webdav/source.hpp"
 #include "support/assertions.hpp"
 #include "support/mock_webdav.hpp"
@@ -208,7 +209,7 @@ TEST(UnitWebdavSource, OpenStreamSkipsWhenServerIgnoresRange) {
   EXPECT_EQ(std::string(buf, 4), "2345");
 }
 
-TEST(UnitWebdavSource, RedirectRequiresActualRedirect) {
+TEST(UnitWebdavSource, RedirectReturnsEffectiveUrlEvenWithout3xx) {
   auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
   WebDavSource source(make_spec(), make_config(true), mock);
 
@@ -221,9 +222,21 @@ TEST(UnitWebdavSource, RedirectRequiresActualRedirect) {
         stream.status = 200;
         stream.redirect_count = 0;
         stream.effective_url = "https://x/a.flac";
+        stream.headers["content-length"] = "1234";
+        auto data = std::make_shared<std::string>("x");
+        stream.read = [data](char* buf, std::size_t n) -> long long {
+          const std::size_t len = std::min(n, data->size());
+          std::memcpy(buf, data->data(), len);
+          data->erase(0, len);
+          return static_cast<long long>(len);
+        };
         return stream;
       });
-  expect_error(source.redirect_target("/a.flac"), ErrorCode::Storage, "没有发生重定向");
+  auto target = source.redirect_target("/a.flac", 1);
+  ASSERT_TRUE(target.ok());
+  EXPECT_EQ(target->url, "https://x/a.flac");
+  ASSERT_TRUE(target->size.has_value());
+  EXPECT_EQ(*target->size, 1234);
 
   EXPECT_CALL(*mock,
               open_stream(testing::_, "/dav/a.flac",
@@ -231,16 +244,112 @@ TEST(UnitWebdavSource, RedirectRequiresActualRedirect) {
       .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
                    const webdav::ClientOptions&) {
         webdav::Stream stream;
-        stream.status = 200;
+        stream.status = 206;
         stream.redirect_count = 2;
         stream.effective_url = "https://signed.example/a.flac?sig=1";
+        stream.headers["content-range"] = "bytes 0-0/1234";
+        auto data = std::make_shared<std::string>("x");
+        stream.read = [data](char* buf, std::size_t n) -> long long {
+          const std::size_t len = std::min(n, data->size());
+          std::memcpy(buf, data->data(), len);
+          data->erase(0, len);
+          return static_cast<long long>(len);
+        };
         return stream;
       });
-  auto redirected = source.redirect_target("/a.flac");
+  auto redirected = source.redirect_target("/a.flac", 1);
   ASSERT_TRUE(redirected.ok());
-  EXPECT_EQ(*redirected, "https://signed.example/a.flac?sig=1");
+  EXPECT_EQ(redirected->url, "https://signed.example/a.flac?sig=1");
+  ASSERT_TRUE(redirected->size.has_value());
+  EXPECT_EQ(*redirected->size, 1234);
 
   EXPECT_TRUE(source.redirect_enabled());
+}
+
+TEST(UnitWebdavSource, FactoryValidateRejectsWrongTypeAndBadConfig) {
+  WebDavSourceFactory factory(nullptr);
+
+  auto spec = make_spec();
+  spec.type = "s3";
+  expect_error(factory.validate(spec), ErrorCode::NotSupported, "不支持的存储类型");
+
+  spec = make_spec();
+  spec.config_json = "{";
+  expect_error(factory.validate(spec), ErrorCode::InvalidArgument, "不是合法 JSON");
+}
+
+TEST(UnitWebdavSource, OpenStreamReportsTotalSize) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock,
+              open_stream(testing::_, "/dav/a.flac",
+                          testing::ElementsAre("Range: bytes=2-"), testing::_))
+      .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                   const webdav::ClientOptions&) {
+        webdav::Stream stream;
+        stream.status = 206;
+        stream.headers["content-range"] = "bytes 2-3/1234";
+        auto data = std::make_shared<std::string>("23");
+        stream.read = [data](char* buf, std::size_t n) -> long long {
+          const std::size_t len = std::min(n, data->size());
+          std::memcpy(buf, data->data(), len);
+          data->erase(0, len);
+          return static_cast<long long>(len);
+        };
+        return stream;
+      });
+
+  auto stream = source.open_stream("/a.flac", 2);
+  ASSERT_TRUE(stream.ok());
+  auto* sized = dynamic_cast<storage::ISizedStream*>((*stream).get());
+  ASSERT_NE(sized, nullptr);
+  ASSERT_TRUE(sized->total_size().has_value());
+  EXPECT_EQ(*sized->total_size(), 1234);
+}
+
+TEST(UnitWebdavSource, RedirectRejectsUserInfo) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(true), mock);
+
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac", testing::_, testing::_))
+      .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                   const webdav::ClientOptions&) {
+        webdav::Stream stream;
+        stream.status = 200;
+        stream.effective_url = "https://user:pass@x/a.flac";
+        stream.headers["content-length"] = "1";
+        auto data = std::make_shared<std::string>("x");
+        stream.read = [data](char* buf, std::size_t n) -> long long {
+          const std::size_t len = std::min(n, data->size());
+          std::memcpy(buf, data->data(), len);
+          data->erase(0, len);
+          return static_cast<long long>(len);
+        };
+        return stream;
+      });
+
+  expect_error(source.redirect_target("/a.flac", 1), ErrorCode::Storage, "包含凭据");
+}
+
+TEST(UnitWebdavSource, RedirectFailsWhenProbeReadsNoBytes) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(true), mock);
+
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac", testing::_, testing::_))
+      .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                   const webdav::ClientOptions&) {
+        webdav::Stream stream;
+        stream.status = 200;
+        stream.effective_url = "https://signed.example/a.flac";
+        stream.headers["content-length"] = "1";
+        stream.read = [](char*, std::size_t) -> long long { return 0; };
+        return stream;
+      });
+
+  auto result = source.redirect_target("/a.flac", 1);
+  expect_error(result, ErrorCode::Storage, "重定向探测失败");
+  EXPECT_NE(result.error().detail.find("只读到 0 字节"), std::string::npos);
 }
 
 TEST(UnitWebdavSource, LocatableUsesBasePathAndUrl) {

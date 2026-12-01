@@ -202,6 +202,18 @@ void StorageController::upsert(const drogon::HttpRequestPtr& req,
   cfg_out["redirect"] = config->redirect;
   in.config_json = compact(cfg_out).asString();
 
+  storage::StorageSpec pre_spec;
+  pre_spec.storage_id = in.storage_id;
+  pre_spec.name = in.name;
+  pre_spec.type = in.type;
+  pre_spec.endpoint = in.endpoint;
+  pre_spec.config_json = in.config_json;
+  pre_spec.state = in.state;
+  if (Status valid = AppContext::instance().registry->validate(pre_spec); !valid) {
+    callback(error_response(valid.error()));
+    return;
+  }
+
   submit_reply(callback, [in, create](IDatabase& db) -> Result<Reply> {
     if (!create) {
       // 更新前先确认存在：不存在给 404，而不是按旧 upsert 语义悄悄新建

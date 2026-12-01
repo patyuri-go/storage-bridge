@@ -6,9 +6,13 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -46,16 +50,63 @@ std::string join_key(const std::string& parent, const std::string& name) {
   return cat(parent, "/", name);
 }
 
+std::string header_value(const std::map<std::string, std::string>& headers,
+                         const std::string& key) {
+  const auto it = headers.find(key);
+  return it == headers.end() ? std::string() : it->second;
+}
+
+std::optional<std::int64_t> parse_size(const std::string& text) {
+  const std::string s = trim(text);
+  if (s.empty()) {
+    return std::nullopt;
+  }
+  std::int64_t value = 0;
+  const char* begin = s.data();
+  const char* end = s.data() + s.size();
+  const auto result = std::from_chars(begin, end, value);
+  if (result.ec != std::errc() || result.ptr != end || value < 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+// 200 看 Content-Length；206 的 Content-Length 只是分片长度，必须看
+// Content-Range 的 total。取不到时返回 nullopt，调用方回退 stat()。
+std::optional<std::int64_t> response_size(
+    int status, const std::map<std::string, std::string>& headers) {
+  if (status == 200) {
+    return parse_size(header_value(headers, "content-length"));
+  }
+  if (status == 206) {
+    const std::string range = header_value(headers, "content-range");
+    const auto slash = range.rfind('/');
+    if (slash == std::string::npos) {
+      return std::nullopt;
+    }
+    return parse_size(range.substr(slash + 1));
+  }
+  return std::nullopt;
+}
+
 webdav::ClientOptions webdav_options(const Options& opts);
 
 // 顺序流：包装 webdav::Stream，处理服务器忽略 Range 时的前导丢弃。
-class WebDavStream final : public storage::IObjectStream {
+class WebDavStream final : public storage::ISizedStream {
 public:
-  WebDavStream(webdav::Stream stream, std::int64_t skip, std::string context)
-      : stream_(std::move(stream)), skip_(skip), context_(std::move(context)) {}
+  WebDavStream(webdav::Stream stream, std::int64_t skip,
+               std::optional<std::int64_t> total_size, std::string context)
+      : stream_(std::move(stream)),
+        skip_(skip),
+        total_size_(total_size),
+        context_(std::move(context)) {}
 
   ~WebDavStream() override {
     stream_.reset();
+  }
+
+  std::optional<std::int64_t> total_size() const override {
+    return total_size_;
   }
 
   Result<std::size_t> read(void* buf, std::size_t len) override {
@@ -127,6 +178,7 @@ private:
 
   webdav::Stream stream_;
   std::int64_t skip_ = 0;
+  std::optional<std::int64_t> total_size_;
   std::string context_;
 };
 
@@ -471,16 +523,22 @@ Result<std::unique_ptr<storage::IObjectStream>> WebDavSource::open_stream(
     return err(ErrorCode::Storage, "下载失败", cat("HTTP ", std::to_string(status)), context);
   }
 
+  const auto size = response_size(status, stream.headers);
   const std::int64_t skip = (status == 200 && offset > 0) ? offset : 0;
   return std::unique_ptr<storage::IObjectStream>(
-      new WebDavStream(std::move(stream), skip, context));
+      new WebDavStream(std::move(stream), skip, size, context));
 }
 
 bool WebDavSource::redirect_enabled() const {
   return config_.redirect;
 }
 
-Result<std::string> WebDavSource::redirect_target(const std::string& key) {
+Result<storage::RedirectTarget> WebDavSource::redirect_target(const std::string& key,
+                                                              std::size_t probe_bytes) {
+  if (probe_bytes == 0) {
+    return err(ErrorCode::InvalidArgument, "probe_bytes 不能为 0", "", key);
+  }
+
   auto normalized = normalize_key(key);
   if (!normalized) {
     return normalized.error();
@@ -491,33 +549,66 @@ Result<std::string> WebDavSource::redirect_target(const std::string& key) {
     return base.error();
   }
 
-  const std::vector<std::string> extra = {"Range: bytes=0-0"};
+  const std::vector<std::string> extra = {
+      cat("Range: bytes=0-", std::to_string(probe_bytes - 1))};
   webdav::Stream stream = client_->open_stream(*base, base->path, extra, webdav_options(opts_));
   const int status = stream.status;
-  const long redirects = stream.redirect_count;
-  std::string effective = stream.effective_url;
-  stream.reset();
+  const std::string effective = stream.effective_url;
+  const std::map<std::string, std::string> headers = stream.headers;
 
   const std::string context = redact_uri(url_for(*normalized));
   if (status == 0) {
+    stream.reset();
     return err(ErrorCode::Network, "重定向探测失败（无法连接或不完整响应）", "", context);
   }
   if (status != 200 && status != 206) {
+    stream.reset();
     return err(ErrorCode::Storage, "重定向探测失败", cat("HTTP ", std::to_string(status)),
                context);
   }
-  if (redirects <= 0) {
-    return err(ErrorCode::Storage, "该位置没有发生重定向", "", context);
-  }
   if (effective.empty()) {
+    stream.reset();
     return err(ErrorCode::Storage, "重定向探测失败", "没有取得最终 URL", context);
   }
 
   webdav::Url check;
   if (!webdav::parseUrl(effective, check)) {
+    stream.reset();
     return err(ErrorCode::Storage, "最终 URL 不是合法的 http(s) URL", effective, context);
   }
-  return effective;
+  if (!check.user.empty() || !check.pass.empty()) {
+    stream.reset();
+    return err(ErrorCode::Storage, "最终 URL 包含凭据，不能返回给客户端", "", context);
+  }
+  if (base->https && !check.https) {
+    stream.reset();
+    return err(ErrorCode::Storage, "最终 URL 从 https 降级为 http", effective, context);
+  }
+
+  if (!stream.read) {
+    stream.reset();
+    return err(ErrorCode::Storage, "重定向探测失败", "无法读取响应体", context);
+  }
+  std::string probe(probe_bytes, '\0');
+  std::size_t got = 0;
+  while (got < probe_bytes) {
+    const long long n = stream.read(probe.data() + got, probe_bytes - got);
+    if (n < 0) {
+      stream.reset();
+      return err(ErrorCode::Storage, "重定向探测失败（连接中断）", "", context);
+    }
+    if (n == 0) {
+      break;
+    }
+    got += static_cast<std::size_t>(n);
+  }
+  stream.reset();
+  if (got != probe_bytes) {
+    return err(ErrorCode::Storage, "重定向探测失败",
+               cat("只读到 ", std::to_string(got), " 字节"), context);
+  }
+
+  return storage::RedirectTarget{effective, response_size(status, headers)};
 }
 
 std::string WebDavSource::display_path(const std::string& key) const {

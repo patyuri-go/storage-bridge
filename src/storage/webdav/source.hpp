@@ -37,7 +37,8 @@ public:
                                                               std::int64_t offset) override;
 
   bool redirect_enabled() const override;
-  Result<std::string> redirect_target(const std::string& key) override;
+  Result<storage::RedirectTarget> redirect_target(const std::string& key,
+                                                   std::size_t probe_bytes) override;
 
   std::string display_path(const std::string& key) const override;
   std::string uri(const std::string& key) const override;

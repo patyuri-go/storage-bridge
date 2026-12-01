@@ -26,6 +26,9 @@ public:
   // 从数据库重建全部源；单个节点非法记 ERROR 跳过，查询失败返回错误。
   Status reload(IDatabase& db);
 
+  // 写库前校验：交给源工厂做纯校验，不建立连接。
+  Status validate(const storage::StorageSpec& spec) const;
+
   Result<std::shared_ptr<storage::IStorageSource>> get(const std::string& storage_id) const;
 
   // 构建并替换单个源；构建失败时保留旧源。

@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -30,8 +31,8 @@
 namespace sb::web {
 namespace {
 
-// 探测分支读多少字节就够判定「这个位置可读」
-constexpr std::size_t kProbeChunk = 64 * 1024;
+// 竞速探测与 302 验证统一读取的字节数：只验证「首字节可用」。
+constexpr std::size_t kProbeBytes = 1;
 // 所有分支都没成功时，客户端最多等多久
 constexpr std::chrono::seconds kFirstByteDeadline{5};
 
@@ -130,13 +131,22 @@ std::string content_type_for(const std::string& mime) {
   return "application/octet-stream";
 }
 
-// 竞速共享状态：探测线程写，handler 线程等
+// 一个参赛位置：302 节点只验证直链，其他节点建流读首字节。
+struct Candidate {
+  EntityLocation loc;
+  std::shared_ptr<storage::IStorageSource> source;
+  bool redirect = false;
+};
+
+// 探测线程写、handler 线程等
 struct RaceState {
   std::mutex mu;
   std::condition_variable cv;
   std::size_t pending = 0;
   bool winner_taken = false;
-  bool abandoned = false; // 响应已经定了，晚到的成功不再需要交接 stream
+  bool abandoned = false; // 响应已经定了，晚到的成功不再需要交接
+  bool winner_is_redirect = false;
+  std::string redirect_url;
   std::unique_ptr<storage::IObjectStream> winner;
   std::string head;                  // winner 已经读到的首块
   std::vector<std::string> failures; // "storage 名: 错误"
@@ -167,31 +177,93 @@ Result<std::unique_ptr<storage::IObjectStream>> open_stream(
   return std::unique_ptr<storage::IObjectStream>(std::move(stream));
 }
 
-// 探测一条位置：打开 + 读首块（最多 want 字节），把结论交给竞速状态并记账。
+// 探测一条位置：302 走直链验证，其他走建流+首字节；大小不符直接失败。
 // 不取消：即使别人已经赢了，也跑完这一小段以判断该位置是否有效。
 void probe_location(const std::shared_ptr<RaceState>& state, const std::shared_ptr<DbPool>& pool,
-                    EntityLocation loc, std::shared_ptr<storage::IStorageSource> source,
-                    std::int64_t offset, std::size_t want) {
+                    Candidate candidate, std::int64_t offset, std::size_t want) {
   Error failure;
+  bool failed = false;
   std::unique_ptr<storage::IObjectStream> stream;
   std::string chunk;
+  std::string redirect_url;
+  std::optional<std::int64_t> actual_size;
   bool ok = false;
 
-  auto opened = open_stream(source, loc.key, offset);
-  if (!opened) {
-    failure = opened.error();
+  const std::string& key = candidate.loc.key;
+
+  if (candidate.redirect) {
+    auto* redirectable = dynamic_cast<storage::IRedirectable*>(candidate.source.get());
+    if (redirectable == nullptr) {
+      failure = err(ErrorCode::NotSupported, "该存储库不支持 302 直链", "", key);
+      failed = true;
+    } else {
+      auto target = redirectable->redirect_target(key, want);
+      if (!target) {
+        failure = target.error();
+        failed = true;
+      } else if (target->url.empty()) {
+        failure = err(ErrorCode::Storage, "302 直链为空", "", key);
+        failed = true;
+      } else {
+        redirect_url = target->url;
+        actual_size = target->size;
+      }
+    }
   } else {
+    auto opened = open_stream(candidate.source, key, offset);
+    if (!opened) {
+      failure = opened.error();
+      failed = true;
+    } else {
+      stream = std::move(*opened);
+      if (auto* sized = dynamic_cast<storage::ISizedStream*>(stream.get())) {
+        actual_size = sized->total_size();
+      }
+    }
+  }
+
+  if (!failed && !actual_size) {
+    if (auto* statable = dynamic_cast<storage::IStatable*>(candidate.source.get())) {
+      auto info = statable->stat(key);
+      if (info) {
+        actual_size = static_cast<std::int64_t>(info->size);
+      }
+    }
+  }
+
+  if (!failed) {
+    if (!actual_size) {
+      failure = err(ErrorCode::Storage, "无法确认文件大小", "", key);
+      failed = true;
+    } else if (*actual_size != candidate.loc.size) {
+      failure = err(ErrorCode::Storage, "文件大小与数据库不一致",
+                    cat("db=", std::to_string(candidate.loc.size),
+                        " actual=", std::to_string(*actual_size)),
+                    key);
+      failed = true;
+    }
+  }
+
+  if (!failed && !candidate.redirect) {
     std::string buf(want, '\0');
-    auto got = (*opened)->read(buf.data(), want);
+    auto got = stream->read(buf.data(), want);
     if (!got) {
       failure = got.error();
+      failed = true;
     } else if (*got == 0) {
-      failure = err(ErrorCode::Storage, "读取到 0 字节", "", loc.key);
+      failure = err(ErrorCode::Storage, "读取到 0 字节", "", key);
+      failed = true;
     } else {
-      ok = true;
       chunk.assign(buf.data(), *got);
-      stream = std::move(*opened);
+      ok = true;
     }
+  } else if (!failed) {
+    ok = true;
+  }
+
+  if (!ok) {
+    stream.reset();
+    redirect_url.clear();
   }
 
   {
@@ -199,12 +271,17 @@ void probe_location(const std::shared_ptr<RaceState>& state, const std::shared_p
     if (ok) {
       if (!state->winner_taken && !state->abandoned) {
         state->winner_taken = true;
-        state->winner = std::move(stream);
-        state->head = std::move(chunk);
+        state->winner_is_redirect = candidate.redirect;
+        if (candidate.redirect) {
+          state->redirect_url = std::move(redirect_url);
+        } else {
+          state->winner = std::move(stream);
+          state->head = std::move(chunk);
+        }
       }
       // 迟到/没人要：stream 在这里析构，连接随之关闭
     } else {
-      state->failures.push_back(cat(source->name(), ": ", failure.message));
+      state->failures.push_back(cat(candidate.source->name(), ": ", failure.message));
     }
     if (state->pending > 0) {
       --state->pending;
@@ -214,7 +291,7 @@ void probe_location(const std::shared_ptr<RaceState>& state, const std::shared_p
 
   // 记账：探测线程不在池内，可以 submit
   try {
-    pool->submit([loc, ok](IDatabase& db) {
+    pool->submit([loc = candidate.loc, ok](IDatabase& db) {
       Status st = ok ? db.mark_location_ok(loc.entity_id, loc.storage_id, loc.key)
                      : db.mark_location_failed(loc.entity_id, loc.storage_id, loc.key);
       if (!st) {
@@ -378,10 +455,6 @@ void EntityController::content(const drogon::HttpRequestPtr& req,
           } else {
             const std::shared_ptr<StorageRegistry> registry = AppContext::instance().registry;
 
-            struct Candidate {
-              EntityLocation loc;
-              std::shared_ptr<storage::IStorageSource> source;
-            };
             std::vector<Candidate> candidates;
             std::vector<std::string> failures;
             for (const auto& loc : *locations) {
@@ -392,7 +465,17 @@ void EntityController::content(const drogon::HttpRequestPtr& req,
                 failures.push_back(cat(loc.storage_id, ": ", source.error().message));
                 continue;
               }
-              candidates.push_back(Candidate{loc, *source});
+              std::shared_ptr<storage::IStorageSource> src = *source;
+              bool redirect = false;
+              auto* redirectable = dynamic_cast<storage::IRedirectable*>(src.get());
+              if (redirectable != nullptr && redirectable->redirect_enabled()) {
+                redirect = true;
+              } else if (dynamic_cast<storage::IStreamable*>(src.get()) == nullptr &&
+                         dynamic_cast<storage::IReadable*>(src.get()) == nullptr) {
+                failures.push_back(cat(src->name(), ": 该存储库不支持读取文件"));
+                continue;
+              }
+              candidates.push_back(Candidate{loc, std::move(src), redirect});
             }
             // 旧 SQL 按 storage 名、key 排序；去掉 join 后在这里保持同样的优先级。
             std::sort(candidates.begin(), candidates.end(),
@@ -403,144 +486,120 @@ void EntityController::content(const drogon::HttpRequestPtr& req,
                         return a.loc.key < b.loc.key;
                       });
 
-            std::string redirect_url;
-            for (const auto& candidate : candidates) {
-              auto* redirectable =
-                  dynamic_cast<storage::IRedirectable*>(candidate.source.get());
-              if (redirectable == nullptr || !redirectable->redirect_enabled()) {
-                continue;
+            if (candidates.empty()) {
+              std::string detail;
+              for (const auto& f : failures) {
+                if (!detail.empty()) {
+                  detail += "; ";
+                }
+                detail += f;
               }
-              auto effective = redirectable->redirect_target(candidate.loc.key);
-              if (!effective) {
-                failures.push_back(
-                    cat(candidate.source->name(), ": ", effective.error().message));
-                continue;
+              if (detail.empty()) {
+                detail = "没有可用的位置";
               }
-              redirect_url = *effective;
-              break;
-            }
-
-            if (!redirect_url.empty()) {
-              resp = drogon::HttpResponse::newHttpResponse();
-              resp->setStatusCode(drogon::k302Found);
-              resp->addHeader("Location", redirect_url);
-              resp->addHeader("Cache-Control", "no-store");
-              resp->addHeader("Accept-Ranges", "bytes");
-              LOG_INFO << cat("redirect content: ", entity_id, " -> ", redirect_url);
+              resp = error_response(err(ErrorCode::NotSupported, "没有支持读取的存储库位置",
+                                        detail,
+                                        cat("GET /api/entities/", entity_id, "/content")));
             } else {
-              std::vector<Candidate> readable;
-              for (auto& candidate : candidates) {
-                if (dynamic_cast<storage::IStreamable*>(candidate.source.get()) != nullptr ||
-                    dynamic_cast<storage::IReadable*>(candidate.source.get()) != nullptr) {
-                  readable.push_back(std::move(candidate));
+              const std::size_t want = static_cast<std::size_t>(
+                  std::min<std::int64_t>(static_cast<std::int64_t>(kProbeBytes), length));
+              auto state = std::make_shared<RaceState>();
+              state->pending = candidates.size();
+              state->failures = failures;
+
+              for (const auto& candidate : candidates) {
+                try {
+                  std::thread(probe_location, state, pool, candidate, offset, want).detach();
+                } catch (const std::exception& e) {
+                  std::lock_guard<std::mutex> lock(state->mu);
+                  if (state->pending > 0) {
+                    --state->pending;
+                  }
+                  state->failures.push_back(
+                      cat(candidate.source->name(), ": 探测线程创建失败: ", e.what()));
+                }
+              }
+              state->cv.notify_all();
+
+              bool winner_is_redirect = false;
+              std::string redirect_url;
+              std::unique_ptr<storage::IObjectStream> winner;
+              std::string head;
+              std::vector<std::string> race_failures;
+              std::size_t unfinished = 0;
+              bool all_failed = false;
+
+              {
+                std::unique_lock<std::mutex> lock(state->mu);
+                state->cv.wait_for(lock, kFirstByteDeadline, [&] {
+                  return state->winner_taken || state->pending == 0;
+                });
+                state->abandoned = true;
+                if (state->winner_taken) {
+                  winner_is_redirect = state->winner_is_redirect;
+                  redirect_url = std::move(state->redirect_url);
+                  winner = std::move(state->winner);
+                  head = std::move(state->head);
                 } else {
-                  failures.push_back(
-                      cat(candidate.source->name(), ": 该存储库不支持读取文件"));
+                  all_failed = (state->pending == 0);
+                  unfinished = state->pending;
+                  race_failures = state->failures;
                 }
               }
 
-              if (readable.empty()) {
+              if (winner_is_redirect && !redirect_url.empty()) {
+                resp = drogon::HttpResponse::newHttpResponse();
+                resp->setStatusCode(drogon::k302Found);
+                resp->addHeader("Location", redirect_url);
+                resp->addHeader("Cache-Control", "no-store");
+                resp->addHeader("Accept-Ranges", "bytes");
+                LOG_INFO << cat("redirect content: ", entity_id, " -> ",
+                                redact_uri(redirect_url));
+              } else if (winner) {
+                auto stream = std::make_shared<StreamState>();
+                stream->stream = std::move(winner);
+                stream->head = std::move(head);
+                stream->remaining = length;
+
+                const std::size_t content_length = static_cast<std::size_t>(length);
+                resp = drogon::HttpResponse::newStreamResponse(
+                    [stream](char* buf, std::size_t n) { return fill_stream(buf, n, stream); },
+                    "", drogon::CT_CUSTOM, ctype, req);
+                resp->setStatusCode(range.valid ? drogon::k206PartialContent : drogon::k200OK);
+                resp->addHeader("Accept-Ranges", "bytes");
+                // 显式给 content-length，drogon 就不会改用 chunked
+                resp->addHeader("Content-Length", std::to_string(content_length));
+                if (range.valid) {
+                  resp->addHeader("Content-Range",
+                                  cat("bytes ", std::to_string(range.start), "-",
+                                      std::to_string(range.end), "/", std::to_string(size)));
+                }
+                LOG_DEBUG << cat("stream start: ", entity_id,
+                                 " offset=", std::to_string(offset),
+                                 " length=", std::to_string(length));
+              } else {
                 std::string detail;
-                for (const auto& f : failures) {
+                for (const auto& f : race_failures) {
                   if (!detail.empty()) {
                     detail += "; ";
                   }
                   detail += f;
                 }
+                if (!all_failed) {
+                  if (!detail.empty()) {
+                    detail += "; ";
+                  }
+                  detail += cat("其余 ", std::to_string(unfinished), " 个位置未在 5 秒内返回");
+                }
                 if (detail.empty()) {
                   detail = "没有可用的位置";
                 }
-                resp = error_response(err(ErrorCode::NotSupported, "没有支持读取的存储库位置",
-                                          detail,
-                                          cat("GET /api/entities/", entity_id, "/content")));
-              } else {
-                const std::size_t want =
-                    static_cast<std::size_t>(std::min<std::int64_t>(kProbeChunk, length));
-                auto state = std::make_shared<RaceState>();
-                state->pending = readable.size();
-                state->failures = failures;
-
-                for (const auto& candidate : readable) {
-                  try {
-                    std::thread(probe_location, state, pool, candidate.loc, candidate.source,
-                                offset, want)
-                        .detach();
-                  } catch (const std::exception& e) {
-                    std::lock_guard<std::mutex> lock(state->mu);
-                    if (state->pending > 0) {
-                      --state->pending;
-                    }
-                    state->failures.push_back(
-                        cat(candidate.source->name(), ": 探测线程创建失败: ", e.what()));
-                  }
-                }
-                state->cv.notify_all();
-
-                std::unique_ptr<storage::IObjectStream> winner;
-                std::string head;
-                std::vector<std::string> race_failures;
-                std::size_t unfinished = 0;
-                bool all_failed = false;
-
-                {
-                  std::unique_lock<std::mutex> lock(state->mu);
-                  state->cv.wait_for(lock, kFirstByteDeadline, [&] {
-                    return state->winner_taken || state->pending == 0;
-                  });
-                  state->abandoned = true;
-                  if (state->winner_taken) {
-                    winner = std::move(state->winner);
-                    head = std::move(state->head);
-                  } else {
-                    all_failed = (state->pending == 0);
-                    unfinished = state->pending;
-                    race_failures = state->failures;
-                  }
-                }
-
-                if (winner) {
-                  auto stream = std::make_shared<StreamState>();
-                  stream->stream = std::move(winner);
-                  stream->head = std::move(head);
-                  stream->remaining = length;
-
-                  const std::size_t content_length = static_cast<std::size_t>(length);
-                  resp = drogon::HttpResponse::newStreamResponse(
-                      [stream](char* buf, std::size_t n) { return fill_stream(buf, n, stream); },
-                      "", drogon::CT_CUSTOM, ctype, req);
-                  resp->setStatusCode(range.valid ? drogon::k206PartialContent : drogon::k200OK);
-                  resp->addHeader("Accept-Ranges", "bytes");
-                  // 显式给 content-length，drogon 就不会改用 chunked
-                  resp->addHeader("Content-Length", std::to_string(content_length));
-                  if (range.valid) {
-                    resp->addHeader("Content-Range",
-                                    cat("bytes ", std::to_string(range.start), "-",
-                                        std::to_string(range.end), "/", std::to_string(size)));
-                  }
-                  LOG_DEBUG << cat("stream start: ", entity_id,
-                                   " offset=", std::to_string(offset),
-                                   " length=", std::to_string(length));
-                } else {
-                  std::string detail;
-                  for (const auto& f : race_failures) {
-                    if (!detail.empty()) {
-                      detail += "; ";
-                    }
-                    detail += f;
-                  }
-                  if (!all_failed) {
-                    if (!detail.empty()) {
-                      detail += "; ";
-                    }
-                    detail += cat("其余 ", std::to_string(unfinished), " 个位置未在 5 秒内返回");
-                  }
-                  if (detail.empty()) {
-                    detail = "没有可用的位置";
-                  }
-                  LOG_WARN << cat("all locations failed: ", entity_id, " ", detail);
-                  resp = error_response(err(ErrorCode::Network, "所有位置都读取失败", detail,
-                                            cat("GET /api/entities/", entity_id, "/content")));
-                }
+                LOG_WARN << cat("all locations failed: ", entity_id, " ", detail);
+                Json::Value body(Json::objectValue);
+                body["error"] = error_json(
+                    err(ErrorCode::Network, "所有位置都读取失败", detail,
+                        cat("GET /api/entities/", entity_id, "/content")));
+                resp = json_response(drogon::k502BadGateway, body);
               }
             }
           }

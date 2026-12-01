@@ -11,6 +11,7 @@ class WebDavSourceFactory final : public storage::ISourceFactory {
 public:
   explicit WebDavSourceFactory(std::shared_ptr<IWebDavClient> client);
 
+  Status validate(const storage::StorageSpec& spec) override;
   Result<std::shared_ptr<storage::IStorageSource>> create(
       const storage::StorageSpec& spec) override;
 

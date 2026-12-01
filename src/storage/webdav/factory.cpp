@@ -13,8 +13,7 @@ namespace sb::storage::webdav {
 WebDavSourceFactory::WebDavSourceFactory(std::shared_ptr<IWebDavClient> client)
     : client_(std::move(client)) {}
 
-Result<std::shared_ptr<storage::IStorageSource>> WebDavSourceFactory::create(
-    const storage::StorageSpec& spec) {
+Status WebDavSourceFactory::validate(const storage::StorageSpec& spec) {
   if (spec.type != "webdav") {
     return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type, spec.storage_id);
   }
@@ -22,6 +21,21 @@ Result<std::shared_ptr<storage::IStorageSource>> WebDavSourceFactory::create(
   auto endpoint = normalize_endpoint(spec.endpoint);
   if (!endpoint) {
     return endpoint.error();
+  }
+
+  auto config = parse_config(spec.config_json);
+  if (!config) {
+    return config.error();
+  }
+
+  // WebDAV 恒支持 IRedirectable，所以 redirect=true 没有额外能力要求。
+  return {};
+}
+
+Result<std::shared_ptr<storage::IStorageSource>> WebDavSourceFactory::create(
+    const storage::StorageSpec& spec) {
+  if (Status validated = validate(spec); !validated) {
+    return validated.error();
   }
 
   auto config = parse_config(spec.config_json);

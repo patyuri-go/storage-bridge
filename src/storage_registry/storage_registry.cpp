@@ -59,6 +59,13 @@ Result<std::shared_ptr<storage::IStorageSource>> StorageRegistry::get(
   return it->second;
 }
 
+Status StorageRegistry::validate(const storage::StorageSpec& spec) const {
+  if (!factory_) {
+    return err(ErrorCode::Internal, "存储库注册表没有源工厂");
+  }
+  return factory_->validate(spec);
+}
+
 Status StorageRegistry::put(const storage::StorageSpec& spec) {
   if (!factory_) {
     return err(ErrorCode::Internal, "存储库注册表没有源工厂");

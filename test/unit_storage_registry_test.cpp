@@ -29,6 +29,13 @@ private:
 // 只认识 type == "fake"；其它类型返回 NotSupported，用来验证 put 失败保留旧源。
 class FakeFactory final : public storage::ISourceFactory {
 public:
+  Status validate(const storage::StorageSpec& spec) override {
+    if (spec.type != "fake") {
+      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type, spec.storage_id);
+    }
+    return {};
+  }
+
   Result<std::shared_ptr<storage::IStorageSource>> create(
       const storage::StorageSpec& spec) override {
     if (spec.type != "fake") {
@@ -97,6 +104,14 @@ TEST(UnitStorageRegistry, PutGetRemoveClear) {
   ASSERT_TRUE(registry.put(make_spec("other")).ok());
   registry.clear();
   expect_error(registry.get("other"), ErrorCode::NotFound);
+}
+
+TEST(UnitStorageRegistry, ValidateDelegatesToFactory) {
+  StorageRegistry registry(std::make_shared<FakeFactory>());
+
+  EXPECT_TRUE(registry.validate(make_spec("sid")).ok());
+  expect_error(registry.validate(make_spec("sid", "坏源", "s3")), ErrorCode::NotSupported,
+               "不支持的存储类型");
 }
 
 TEST(UnitStorageRegistry, ReloadBuildsAllAndSkipsInvalid) {

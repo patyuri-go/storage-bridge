@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace sb::storage {
@@ -59,6 +60,14 @@ public:
   virtual Result<std::int64_t> skip(std::int64_t n) = 0;
 };
 
+// 可选能力：顺序流能报告底层对象的实际总大小（Content-Length /
+// Content-Range 的 total）。拿不到时返回 nullopt，调用方可回退 IStatable。
+class ISizedStream : public IObjectStream {
+public:
+  ~ISizedStream() override = default;
+  virtual std::optional<std::int64_t> total_size() const = 0;
+};
+
 // 从 offset 开始打开顺序流。content 优先使用它。
 class IStreamable {
 public:
@@ -67,12 +76,20 @@ public:
       const std::string& key, std::int64_t offset = 0) = 0;
 };
 
+struct RedirectTarget {
+  std::string url;                  // 跟随重定向后的最终直链
+  std::optional<std::int64_t> size; // 探测响应里看到的对象总大小
+};
+
 // 能算出最终直链的类型能力；redirect_enabled() 是节点配置开关。
 class IRedirectable {
 public:
   virtual ~IRedirectable() = default;
   virtual bool redirect_enabled() const = 0;
-  virtual Result<std::string> redirect_target(const std::string& key) = 0;
+  // 发一次 GET + Range: bytes=0-(probe_bytes-1)，跟随重定向、读满 probe_bytes
+  // 字节，并返回最终 URL 与响应头里的大小；probe_bytes 由调用方决定。
+  virtual Result<RedirectTarget> redirect_target(const std::string& key,
+                                                  std::size_t probe_bytes) = 0;
 };
 
 // 兼容 file API 的 path/uri 字段，不参与读取能力判断。

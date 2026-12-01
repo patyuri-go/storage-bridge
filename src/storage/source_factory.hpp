@@ -11,6 +11,8 @@ namespace sb::storage {
 class ISourceFactory {
 public:
   virtual ~ISourceFactory() = default;
+  // 写库前的纯校验：类型/endpoint/config/能力是否自洽；不建立连接。
+  virtual Status validate(const StorageSpec& spec) = 0;
   virtual Result<std::shared_ptr<IStorageSource>> create(const StorageSpec& spec) = 0;
 };
 

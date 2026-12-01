@@ -62,6 +62,13 @@ private:
 
 class FakeFactory final : public storage::ISourceFactory {
 public:
+  Status validate(const storage::StorageSpec& spec) override {
+    if (spec.type != "noread") {
+      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type, spec.storage_id);
+    }
+    return {};
+  }
+
   Result<std::shared_ptr<storage::IStorageSource>> create(
       const storage::StorageSpec& spec) override {
     if (spec.type == "noread") {
