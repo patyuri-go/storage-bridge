@@ -1,5 +1,6 @@
 #pragma once
 
+#include "io/byte_io.hpp"
 #include "result.hpp"
 #include "util.hpp"
 
@@ -74,6 +75,23 @@ public:
   virtual ~IStreamable() = default;
   virtual Result<std::unique_ptr<IObjectStream>> open_stream(
       const std::string& key, std::int64_t offset = 0) = 0;
+};
+
+struct UploadOptions {
+  // 已知对象总大小时由实现校验；未知用 nullopt。
+  std::optional<std::uint64_t> size;
+  bool overwrite = false;
+  bool create_parents = false;
+};
+
+// 流式写入能力。key 语义与读取接口一致：存储根相对路径。
+class IUploadable {
+public:
+  virtual ~IUploadable() = default;
+  // 目标已存在且 !overwrite -> Conflict；父目录不存在且 !create_parents ->
+  // NotFound；create_parents=true 时由实现尽力创建父目录。
+  virtual Result<std::unique_ptr<io::IByteWriter>> open_write(
+      const std::string& key, const UploadOptions& options) = 0;
 };
 
 struct RedirectTarget {
