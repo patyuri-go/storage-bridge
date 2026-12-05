@@ -38,6 +38,7 @@ add_library(storage_bridge_core STATIC
   src/job_worker.cpp
   src/scan_job.cpp
   src/hasher.cpp
+  src/io/cache_file.cpp
   src/storage/adapters.cpp
   src/storage/webdav/config.cpp
   src/storage/webdav/factory.cpp
