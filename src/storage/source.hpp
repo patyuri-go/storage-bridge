@@ -82,6 +82,9 @@ struct UploadOptions {
   std::optional<std::uint64_t> size;
   bool overwrite = false;
   bool create_parents = false;
+  // 调用方显式传入的 key 是临时对象；允许覆盖同名残留临时对象。
+  // 不表示目录语义，也不在 finish() 时发布。
+  bool temporary = false;
 };
 
 // 流式写入能力。key 语义与读取接口一致：存储根相对路径。
@@ -92,6 +95,14 @@ public:
   // NotFound；create_parents=true 时由实现尽力创建父目录。
   virtual Result<std::unique_ptr<io::IByteWriter>> open_write(
       const std::string& key, const UploadOptions& options) = 0;
+
+  // 同 storage 内移动。源不存在 -> NotFound；目标存在且 !overwrite ->
+  // Conflict；overwrite=true 时直接替换。
+  virtual Status move(const std::string& from, const std::string& to,
+                      bool overwrite = false) = 0;
+
+  // 删除单个对象。key 不存在视为成功（幂等）。
+  virtual Status remove(const std::string& key) = 0;
 };
 
 struct RedirectTarget {
