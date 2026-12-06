@@ -11,18 +11,19 @@
 namespace sb::io {
 
 // 本地缓存文件：把一次上传先落到临时文件，再交给后续任务慢慢消费。
-// 缓存对象拥有唯一的写流和所有读流；调用方只借用返回的指针，不得 delete，
-// 且不得让指针活过缓存对象。
+// 缓存对象拥有唯一的写流和所有读流；调用方只借用 weak_ptr，必须 lock() 后使用。
+// 缓存对象销毁后，未 lock 的 weak_ptr 过期；已 lock 的流可继续使用，但写流会因
+// 缓存状态销毁而返回错误。
 class ICacheFile {
 public:
   virtual ~ICacheFile() = default;
 
-  // 首次调用创建唯一写流；之后返回同一个指针；finish() 后再调用返回 Conflict。
-  virtual Result<IByteWriter*> open_writer() = 0;
+  // 首次调用创建唯一写流；之后返回同一个 weak_ptr；finish() 后再调用返回 Conflict。
+  virtual Result<std::weak_ptr<IByteWriter>> open_writer() = 0;
 
   // 只能在写流 finish() 成功后调用；每次返回一个从 0 开始的独立读流。
-  // 返回的读流由缓存对象持有。
-  virtual Result<IByteReader*> open_reader() = 0;
+  // 返回的读流由缓存对象持有，调用方通过 weak_ptr 借用。
+  virtual Result<std::weak_ptr<IByteReader>> open_reader() = 0;
 
   // 当前已写入的字节数，写入过程中也可调用。
   virtual std::uint64_t size() const = 0;
@@ -42,16 +43,16 @@ public:
   FileCache(const FileCache&) = delete;
   FileCache& operator=(const FileCache&) = delete;
 
-  Result<IByteWriter*> open_writer() override;
-  Result<IByteReader*> open_reader() override;
+  Result<std::weak_ptr<IByteWriter>> open_writer() override;
+  Result<std::weak_ptr<IByteReader>> open_reader() override;
   std::uint64_t size() const override;
 
 private:
   struct Impl;
   class Writer;
-  explicit FileCache(std::unique_ptr<Impl> impl);
+  explicit FileCache(std::shared_ptr<Impl> impl);
 
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 } // namespace sb::io

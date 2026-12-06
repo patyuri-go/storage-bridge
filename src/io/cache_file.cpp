@@ -70,8 +70,8 @@ struct FileCache::Impl {
   std::optional<std::uint64_t> max_bytes;
   std::uint64_t size = 0;
   bool finished = false;
-  std::unique_ptr<Writer> writer;
-  std::vector<std::unique_ptr<IByteReader>> readers;
+  std::shared_ptr<Writer> writer;
+  std::vector<std::shared_ptr<IByteReader>> readers;
 
   ~Impl();
 
@@ -131,18 +131,26 @@ struct FileCache::Impl {
 
 class FileCache::Writer final : public IByteWriter {
 public:
-  explicit Writer(Impl& impl) : impl_(impl) {}
+  explicit Writer(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
   Result<std::size_t> write(const void* buf, std::size_t len) override {
-    return impl_.write(buf, len);
+    auto impl = impl_.lock();
+    if (!impl) {
+      return err(ErrorCode::Conflict, "缓存文件已销毁，不能再写");
+    }
+    return impl->write(buf, len);
   }
 
   Status finish() override {
-    return impl_.finish();
+    auto impl = impl_.lock();
+    if (!impl) {
+      return err(ErrorCode::Conflict, "缓存文件已销毁，不能完成写入");
+    }
+    return impl->finish();
   }
 
 private:
-  Impl& impl_;
+  std::weak_ptr<Impl> impl_;
 };
 
 FileCache::Impl::~Impl() {
@@ -169,7 +177,7 @@ Result<std::unique_ptr<ICacheFile>> FileCache::create(
   name.push_back('\0');
 
   // Impl 先接管生命周期：后续任何一步失败都会关闭并删除临时文件。
-  auto impl = std::make_unique<Impl>();
+  auto impl = std::make_shared<Impl>();
   const int fd = ::mkstemp(name.data());
   if (fd < 0) {
     return err(ErrorCode::Io, "创建缓存文件失败", std::strerror(errno), dir.string());
@@ -185,21 +193,21 @@ Result<std::unique_ptr<ICacheFile>> FileCache::create(
   return std::unique_ptr<ICacheFile>(new FileCache(std::move(impl)));
 }
 
-FileCache::FileCache(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+FileCache::FileCache(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 FileCache::~FileCache() = default;
 
-Result<IByteWriter*> FileCache::open_writer() {
+Result<std::weak_ptr<IByteWriter>> FileCache::open_writer() {
   if (impl_->finished) {
     return err(ErrorCode::Conflict, "缓存文件已完成写入，不能再次打开写流");
   }
   if (!impl_->writer) {
-    impl_->writer = std::make_unique<Writer>(*impl_);
+    impl_->writer = std::make_shared<Writer>(impl_);
   }
-  return impl_->writer.get();
+  return std::weak_ptr<IByteWriter>(impl_->writer);
 }
 
-Result<IByteReader*> FileCache::open_reader() {
+Result<std::weak_ptr<IByteReader>> FileCache::open_reader() {
   if (!impl_->finished) {
     return err(ErrorCode::Conflict, "缓存文件尚未完成写入");
   }
@@ -213,9 +221,9 @@ Result<IByteReader*> FileCache::open_reader() {
     return err(ErrorCode::Io, "打开缓存文件失败", std::strerror(errno));
   }
 
-  auto reader = std::make_unique<CacheReader>(fd);
-  impl_->readers.push_back(std::move(reader));
-  return impl_->readers.back().get();
+  auto reader = std::make_shared<CacheReader>(fd);
+  impl_->readers.push_back(reader);
+  return std::weak_ptr<IByteReader>(reader);
 }
 
 std::uint64_t FileCache::size() const {

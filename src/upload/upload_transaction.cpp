@@ -1,0 +1,646 @@
+#include "upload/upload_transaction.hpp"
+
+#include "entity_repository.hpp"
+#include "hasher.hpp"
+#include "io/cache_file.hpp"
+#include "storage/source.hpp"
+#include "storage_registry/storage_registry.hpp"
+#include "upload/mime.hpp"
+#include "util.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace sb::upload {
+
+namespace {
+
+constexpr std::size_t kCopyChunk = 256 * 1024;
+
+bool is_uuid(const std::string& s) {
+  if (s.size() != 36) {
+    return false;
+  }
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') {
+        return false;
+      }
+    } else if (!std::isxdigit(static_cast<unsigned char>(c))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string random_hex(std::size_t bytes) {
+  static std::mutex mu;
+  static std::mt19937_64 rng(std::random_device{}());
+  std::lock_guard<std::mutex> lock(mu);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes * 2);
+  for (std::size_t i = 0; i < bytes; ++i) {
+    const auto value = static_cast<unsigned>(rng() & 0xffU);
+    out.push_back(kHex[value >> 4U]);
+    out.push_back(kHex[value & 0x0fU]);
+  }
+  return out;
+}
+
+// 内部线程池只跑 commit 的远端上传/MOVE/写库；create/get/open_writer 同步。
+class ThreadPool {
+public:
+  explicit ThreadPool(std::size_t threads) {
+    if (threads == 0) {
+      threads = 1;
+    }
+    for (std::size_t i = 0; i < threads; ++i) {
+      workers_.emplace_back([this] { worker_main(); });
+    }
+  }
+
+  ~ThreadPool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    for (auto& worker : workers_) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+
+  ThreadPool(const ThreadPool&) = delete;
+  ThreadPool& operator=(const ThreadPool&) = delete;
+
+  bool submit(std::function<void()> task) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        return false;
+      }
+      tasks_.push_back(std::move(task));
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+private:
+  void worker_main() {
+    for (;;) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
+        if (stopping_ && tasks_.empty()) {
+          return;
+        }
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      task();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> tasks_;
+  std::vector<std::thread> workers_;
+  bool stopping_ = false;
+};
+
+struct TaskState;
+class TaskWriter;
+
+struct TaskState {
+  explicit TaskState(std::shared_ptr<io::ICacheFile> cache_file)
+      : cache(std::move(cache_file)) {}
+
+  std::mutex mu;
+  std::shared_ptr<io::ICacheFile> cache;
+  std::shared_ptr<io::IByteWriter> cache_writer;
+  std::shared_ptr<TaskWriter> writer;
+  Sha256 hasher;
+  std::uint64_t size = 0;
+  bool finished = false;
+  bool aborted = false;
+  bool commit_started = false;
+  bool terminal = false;
+  UploadTaskState phase = UploadTaskState::Created;
+  std::promise<Result<UploadResult>> promise;
+  std::shared_future<Result<UploadResult>> future;
+};
+
+class TaskWriter final : public io::IByteWriter {
+public:
+  explicit TaskWriter(std::weak_ptr<TaskState> state) : state_(std::move(state)) {}
+
+  Result<std::size_t> write(const void* buf, std::size_t len) override {
+    auto state = state_.lock();
+    if (!state) {
+      return err(ErrorCode::Conflict, "上传任务已销毁，不能再写");
+    }
+    std::lock_guard<std::mutex> lock(state->mu);
+    if (state->aborted) {
+      return err(ErrorCode::Conflict, "上传任务已中止，不能再写");
+    }
+    if (state->finished) {
+      return err(ErrorCode::InvalidArgument, "缓存文件已完成写入，不能再写");
+    }
+    if (!state->cache_writer) {
+      return err(ErrorCode::Io, "缓存文件已销毁，不能再写");
+    }
+    auto written = state->cache_writer->write(buf, len);
+    if (!written) {
+      return written;
+    }
+    if (*written > 0) {
+      Status updated = state->hasher.update(buf, *written);
+      if (!updated) {
+        return updated.error();
+      }
+      state->size += *written;
+      state->phase = UploadTaskState::Writing;
+    }
+    return written;
+  }
+
+  Status finish() override {
+    auto state = state_.lock();
+    if (!state) {
+      return err(ErrorCode::Conflict, "上传任务已销毁，不能完成写入");
+    }
+    std::lock_guard<std::mutex> lock(state->mu);
+    if (state->aborted) {
+      return err(ErrorCode::Conflict, "上传任务已中止，不能完成写入");
+    }
+    if (state->finished) {
+      return {};
+    }
+    if (!state->cache_writer) {
+      return err(ErrorCode::Io, "缓存文件已销毁，不能完成写入");
+    }
+    Status finished = state->cache_writer->finish();
+    if (finished) {
+      state->finished = true;
+      state->phase = UploadTaskState::Written;
+    }
+    return finished;
+  }
+
+private:
+  std::weak_ptr<TaskState> state_;
+};
+
+void complete_task(const std::shared_ptr<TaskState>& state, Result<UploadResult> result,
+                   bool success) {
+  std::lock_guard<std::mutex> lock(state->mu);
+  if (state->terminal) {
+    return;
+  }
+  state->terminal = true;
+  state->phase = success ? UploadTaskState::Committed : UploadTaskState::Failed;
+  state->cache.reset();
+  state->cache_writer.reset();
+  state->promise.set_value(std::move(result));
+}
+
+void fail_task(const std::shared_ptr<TaskState>& state, Error error) {
+  complete_task(state, Result<UploadResult>(std::move(error)), false);
+}
+
+void remove_quietly(const std::shared_ptr<storage::IUploadable>& uploadable,
+                    const std::string& key) {
+  if (uploadable) {
+    (void)uploadable->remove(key);
+  }
+}
+
+// 真正在池线程里跑的部分：缓存 -> 临时对象 -> DB 事务 -> MOVE/location。
+void run_commit(std::shared_ptr<TaskState> state,
+                std::shared_ptr<storage::IUploadable> uploadable, std::string storage_id,
+                std::string mime_type, std::string extension,
+                IEntityRepository& repository) {
+  std::string sha256;
+  std::uint64_t size = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mu);
+    if (state->aborted) {
+      fail_task(state, err(ErrorCode::Conflict, "上传任务已中止"));
+      return;
+    }
+    auto hex = state->hasher.hex_final();
+    if (!hex) {
+      fail_task(state, hex.error());
+      return;
+    }
+    sha256 = *hex;
+    size = state->size;
+  }
+
+  auto existing = repository.find_location_by_sha(storage_id, sha256);
+  if (!existing) {
+    fail_task(state, existing.error());
+    return;
+  }
+  if (*existing) {
+    UploadResult result;
+    result.action = UploadAction::Reused;
+    result.entity_id = **existing;
+    result.sha256 = sha256;
+    result.size = size;
+    complete_task(state, std::move(result), true);
+    return;
+  }
+
+  auto known_entity = repository.find_entity_by_sha(sha256);
+  if (!known_entity) {
+    fail_task(state, known_entity.error());
+    return;
+  }
+  if (*known_entity && (*known_entity)->size != size) {
+    fail_task(state, err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "",
+                         storage_id));
+    return;
+  }
+
+  const std::string temp_key = "/.sb-tmp/" + random_hex(16);
+  storage::UploadOptions upload_options;
+  upload_options.size = size;
+  upload_options.overwrite = true;
+  upload_options.create_parents = true;
+  upload_options.temporary = true;
+
+  auto temp_writer = uploadable->open_write(temp_key, upload_options);
+  if (!temp_writer) {
+    fail_task(state, temp_writer.error());
+    return;
+  }
+
+  auto reader_result = state->cache->open_reader();
+  if (!reader_result) {
+    remove_quietly(uploadable, temp_key);
+    fail_task(state, reader_result.error());
+    return;
+  }
+  auto reader = reader_result->lock();
+  if (!reader) {
+    remove_quietly(uploadable, temp_key);
+    fail_task(state, err(ErrorCode::Io, "缓存读流已失效", "", storage_id));
+    return;
+  }
+
+  std::array<char, kCopyChunk> buffer{};
+  for (;;) {
+    auto got = reader->read(buffer.data(), buffer.size());
+    if (!got) {
+      remove_quietly(uploadable, temp_key);
+      fail_task(state, got.error());
+      return;
+    }
+    if (*got == 0) {
+      break;
+    }
+    std::size_t offset = 0;
+    while (offset < *got) {
+      auto written = (*temp_writer)->write(buffer.data() + offset, *got - offset);
+      if (!written) {
+        remove_quietly(uploadable, temp_key);
+        fail_task(state, written.error());
+        return;
+      }
+      if (*written == 0) {
+        remove_quietly(uploadable, temp_key);
+        fail_task(state, err(ErrorCode::Io, "临时对象写入没有进展", "", storage_id));
+        return;
+      }
+      offset += *written;
+    }
+  }
+  Status temp_finished = (*temp_writer)->finish();
+  if (!temp_finished) {
+    remove_quietly(uploadable, temp_key);
+    fail_task(state, temp_finished.error());
+    return;
+  }
+
+  std::string entity_id;
+  std::string final_key;
+  bool moved = false;
+  bool reused = false;
+
+  Status tx = repository.with_transaction([&](IEntityRepository& tx_repo) -> Status {
+    auto entity = tx_repo.find_or_create_entity(sha256, size, mime_type);
+    if (!entity) {
+      return entity.error();
+    }
+    if (entity->size != size) {
+      return err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id);
+    }
+
+    auto location = tx_repo.find_location_by_sha(storage_id, sha256);
+    if (!location) {
+      return location.error();
+    }
+    if (*location) {
+      reused = true;
+      entity_id = **location;
+      return {};
+    }
+
+    entity_id = entity->entity_id;
+    final_key = cat("/", entity_id, ".", extension);
+    Status moved_status = uploadable->move(temp_key, final_key, true);
+    if (!moved_status) {
+      return moved_status;
+    }
+    moved = true;
+    return tx_repo.upsert_location(entity_id, storage_id, final_key);
+  });
+
+  if (!tx) {
+    if (moved) {
+      remove_quietly(uploadable, final_key);
+    }
+    remove_quietly(uploadable, temp_key);
+    fail_task(state, tx.error());
+    return;
+  }
+
+  if (reused) {
+    remove_quietly(uploadable, temp_key);
+    UploadResult result;
+    result.action = UploadAction::Reused;
+    result.entity_id = entity_id;
+    result.sha256 = sha256;
+    result.size = size;
+    complete_task(state, std::move(result), true);
+    return;
+  }
+
+  UploadResult result;
+  result.action = UploadAction::Uploaded;
+  result.entity_id = entity_id;
+  result.sha256 = sha256;
+  result.size = size;
+  complete_task(state, std::move(result), true);
+}
+
+class FileUploadTask final : public IUploadTask {
+public:
+  FileUploadTask(std::string storage_id, std::string mime_type, std::string extension,
+                 std::shared_ptr<storage::IUploadable> uploadable,
+                 std::shared_ptr<io::ICacheFile> cache, std::weak_ptr<ThreadPool> pool,
+                 IEntityRepository& repository)
+      : storage_id_(std::move(storage_id)),
+        mime_type_(std::move(mime_type)),
+        extension_(std::move(extension)),
+        uploadable_(std::move(uploadable)),
+        pool_(std::move(pool)),
+        repository_(repository),
+        state_(std::make_shared<TaskState>(std::move(cache))) {}
+
+  ~FileUploadTask() override { (void)abort(); }
+
+  Result<std::weak_ptr<io::IByteWriter>> open_writer() override {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    if (state_->aborted) {
+      return err(ErrorCode::Conflict, "上传任务已中止");
+    }
+    if (state_->terminal) {
+      return err(ErrorCode::Conflict, "上传任务已结束");
+    }
+    if (state_->writer) {
+      return std::weak_ptr<io::IByteWriter>(state_->writer);
+    }
+    auto opened = state_->cache->open_writer();
+    if (!opened) {
+      return opened.error();
+    }
+    auto cache_writer = opened->lock();
+    if (!cache_writer) {
+      return err(ErrorCode::Io, "缓存写流已失效");
+    }
+    state_->cache_writer = std::move(cache_writer);
+    state_->writer = std::make_shared<TaskWriter>(state_);
+    state_->phase = UploadTaskState::Writing;
+    return std::weak_ptr<io::IByteWriter>(state_->writer);
+  }
+
+  Result<UploadFuture> commit() override {
+    std::unique_lock<std::mutex> lock(state_->mu);
+    if (state_->aborted) {
+      return err(ErrorCode::Conflict, "上传任务已中止");
+    }
+    if (state_->terminal) {
+      if (state_->phase == UploadTaskState::Aborted) {
+        return err(ErrorCode::Conflict, "上传任务已中止");
+      }
+      return state_->future;
+    }
+    if (!state_->finished) {
+      return err(ErrorCode::Conflict, "写流尚未完成");
+    }
+    if (state_->commit_started) {
+      return state_->future;
+    }
+
+    auto pool = pool_.lock();
+    if (!pool) {
+      state_->terminal = true;
+      state_->phase = UploadTaskState::Failed;
+      state_->cache.reset();
+      state_->cache_writer.reset();
+      state_->future = state_->promise.get_future().share();
+      state_->promise.set_value(
+          Result<UploadResult>(err(ErrorCode::Internal, "上传线程池已停止")));
+      return state_->future;
+    }
+
+    state_->commit_started = true;
+    state_->phase = UploadTaskState::Committing;
+    state_->future = state_->promise.get_future().share();
+    auto future = state_->future;
+    auto state = state_;
+    auto uploadable = uploadable_;
+    std::string storage_id = storage_id_;
+    std::string mime_type = mime_type_;
+    std::string extension = extension_;
+    IEntityRepository* repository = &repository_;
+    lock.unlock();
+
+    const bool queued = pool->submit([state, uploadable, storage_id, mime_type, extension,
+                                      repository] {
+      run_commit(state, uploadable, storage_id, mime_type, extension, *repository);
+    });
+    if (!queued) {
+      std::lock_guard<std::mutex> relock(state_->mu);
+      if (!state_->terminal) {
+        state_->terminal = true;
+        state_->phase = UploadTaskState::Failed;
+        state_->cache.reset();
+        state_->cache_writer.reset();
+        state_->promise.set_value(
+            Result<UploadResult>(err(ErrorCode::Internal, "上传线程池已停止")));
+      }
+    }
+    return future;
+  }
+
+  Status abort() override {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    if (state_->terminal) {
+      return {};
+    }
+    if (state_->commit_started) {
+      return err(ErrorCode::Conflict, "提交已开始，不能中止");
+    }
+    state_->aborted = true;
+    state_->terminal = true;
+    state_->phase = UploadTaskState::Aborted;
+    state_->cache.reset();
+    state_->cache_writer.reset();
+    state_->writer.reset();
+    return {};
+  }
+
+  UploadTaskState state() const override {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    return state_->phase;
+  }
+
+private:
+  std::string storage_id_;
+  std::string mime_type_;
+  std::string extension_;
+  std::shared_ptr<storage::IUploadable> uploadable_;
+  std::weak_ptr<ThreadPool> pool_;
+  IEntityRepository& repository_;
+  std::shared_ptr<TaskState> state_;
+};
+
+class FileUploadTransaction final : public IUploadTransaction {
+public:
+  FileUploadTransaction(StorageRegistry& registry, IEntityRepository& repository,
+                        std::filesystem::path cache_dir,
+                        std::optional<std::uint64_t> max_bytes = std::nullopt,
+                        std::size_t threads = 2)
+      : pool_(std::make_shared<ThreadPool>(threads)),
+        registry_(registry),
+        repository_(repository),
+        cache_dir_(std::move(cache_dir)),
+        max_bytes_(max_bytes) {}
+
+  ~FileUploadTransaction() override { tasks_.clear(); }
+
+  Result<std::string> create(const UploadRequest& request) override {
+    if (!is_uuid(request.storage_id)) {
+      return err(ErrorCode::InvalidArgument, "storage_id 不是合法 UUID", "",
+                 request.storage_id);
+    }
+    auto mime = normalize_mime(request.mime_type);
+    if (!mime) {
+      return mime.error();
+    }
+    auto extension = extension_for_mime(*mime);
+    if (!extension) {
+      return extension.error();
+    }
+
+    auto source = registry_.get(request.storage_id);
+    if (!source) {
+      return source.error();
+    }
+    auto uploadable = std::dynamic_pointer_cast<storage::IUploadable>(*source);
+    if (!uploadable) {
+      return err(ErrorCode::NotSupported, "该存储库不支持上传", "",
+                 request.storage_id);
+    }
+
+    auto created = io::FileCache::create(cache_dir_, max_bytes_);
+    if (!created) {
+      return created.error();
+    }
+    auto cache = std::shared_ptr<io::ICacheFile>(std::move(*created));
+
+    std::string task_id;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      do {
+        task_id = random_hex(16);
+      } while (tasks_.find(task_id) != tasks_.end());
+
+      tasks_[task_id] = std::make_shared<FileUploadTask>(
+          request.storage_id, *mime, *extension, std::move(uploadable),
+          std::move(cache), pool_, repository_);
+    }
+    return task_id;
+  }
+
+  Result<std::shared_ptr<IUploadTask>> get(const std::string& task_id) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = tasks_.find(task_id);
+    if (it == tasks_.end()) {
+      return err(ErrorCode::NotFound, "上传任务不存在", "", task_id);
+    }
+    return it->second;
+  }
+
+  Result<UploadFuture> commit(const std::string& task_id) override {
+    auto task = get(task_id);
+    if (!task) {
+      return task.error();
+    }
+    return (*task)->commit();
+  }
+
+  Status remove(const std::string& task_id) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    tasks_.erase(task_id);
+    return {};
+  }
+
+private:
+  std::shared_ptr<ThreadPool> pool_;
+  StorageRegistry& registry_;
+  IEntityRepository& repository_;
+  std::filesystem::path cache_dir_;
+  std::optional<std::uint64_t> max_bytes_;
+  std::mutex mu_;
+  std::map<std::string, std::shared_ptr<IUploadTask>> tasks_;
+};
+
+} // namespace
+
+Result<std::unique_ptr<IUploadTransaction>> make_file_upload_transaction(
+    StorageRegistry& registry, IEntityRepository& repository,
+    std::filesystem::path cache_dir, std::optional<std::uint64_t> max_bytes,
+    std::size_t threads) {
+  if (cache_dir.empty()) {
+    return err(ErrorCode::InvalidArgument, "缓存目录不能为空");
+  }
+  return std::unique_ptr<IUploadTransaction>(
+      new FileUploadTransaction(registry, repository, std::move(cache_dir), max_bytes, threads));
+}
+
+} // namespace sb::upload

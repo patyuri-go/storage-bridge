@@ -41,6 +41,8 @@ add_library(storage_bridge_core STATIC
   src/hasher.cpp
   src/io/cache_file.cpp
   src/mime/mime_detector.cpp
+  src/upload/mime.cpp
+  src/upload/upload_transaction.cpp
   src/storage/adapters.cpp
   src/storage/webdav/config.cpp
   src/storage/webdav/factory.cpp

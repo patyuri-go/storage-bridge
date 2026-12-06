@@ -86,7 +86,8 @@ TEST_F(UnitCacheFileTest, WriteFinishReadRoundTrip) {
 
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  IByteWriter* writer = *opened;
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
 
   ASSERT_TRUE(writer->write("hello ", 6).ok());
   EXPECT_EQ(cache->size(), 6u);
@@ -98,11 +99,15 @@ TEST_F(UnitCacheFileTest, WriteFinishReadRoundTrip) {
 
   auto first = cache->open_reader();
   ASSERT_TRUE(first.ok()) << first.error().message;
-  EXPECT_EQ(read_all(**first), "hello world");
+  auto first_reader = first->lock();
+  ASSERT_NE(first_reader, nullptr);
+  EXPECT_EQ(read_all(*first_reader), "hello world");
 
   auto second = cache->open_reader();
   ASSERT_TRUE(second.ok()) << second.error().message;
-  EXPECT_EQ(read_all(**second), "hello world");
+  auto second_reader = second->lock();
+  ASSERT_NE(second_reader, nullptr);
+  EXPECT_EQ(read_all(*second_reader), "hello world");
 }
 
 TEST_F(UnitCacheFileTest, OpenReaderBeforeFinishReturnsConflict) {
@@ -110,6 +115,8 @@ TEST_F(UnitCacheFileTest, OpenReaderBeforeFinishReturnsConflict) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
 
   expect_error(cache->open_reader(), ErrorCode::Conflict, "尚未完成写入");
 }
@@ -122,9 +129,13 @@ TEST_F(UnitCacheFileTest, OpenWriterReturnsSameAndRejectsAfterFinish) {
   auto second = cache->open_writer();
   ASSERT_TRUE(first.ok());
   ASSERT_TRUE(second.ok());
-  EXPECT_EQ(*first, *second);
+  auto first_writer = first->lock();
+  auto second_writer = second->lock();
+  ASSERT_NE(first_writer, nullptr);
+  ASSERT_NE(second_writer, nullptr);
+  EXPECT_EQ(first_writer.get(), second_writer.get());
 
-  ASSERT_TRUE((*first)->finish().ok());
+  ASSERT_TRUE(first_writer->finish().ok());
   expect_error(cache->open_writer(), ErrorCode::Conflict, "不能再次打开写流");
 }
 
@@ -133,10 +144,12 @@ TEST_F(UnitCacheFileTest, WriteAfterFinishReturnsInvalidArgument) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
-  ASSERT_TRUE((*opened)->finish().ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
+  ASSERT_TRUE(writer->finish().ok());
 
-  expect_error((*opened)->write("x", 1), ErrorCode::InvalidArgument, "不能再写");
-  expect_error((*opened)->write("", 0), ErrorCode::InvalidArgument, "不能再写");
+  expect_error(writer->write("x", 1), ErrorCode::InvalidArgument, "不能再写");
+  expect_error(writer->write("", 0), ErrorCode::InvalidArgument, "不能再写");
 }
 
 TEST_F(UnitCacheFileTest, RejectsOverLimitChunkWithoutWritingIt) {
@@ -144,7 +157,8 @@ TEST_F(UnitCacheFileTest, RejectsOverLimitChunkWithoutWritingIt) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
-  IByteWriter* writer = *opened;
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
 
   ASSERT_TRUE(writer->write("abc", 3).ok());
   expect_error(writer->write("de", 2), ErrorCode::InvalidArgument, "超过缓存文件大小上限");
@@ -153,7 +167,9 @@ TEST_F(UnitCacheFileTest, RejectsOverLimitChunkWithoutWritingIt) {
   ASSERT_TRUE(writer->finish().ok());
   auto reader = cache->open_reader();
   ASSERT_TRUE(reader.ok());
-  EXPECT_EQ(read_all(**reader), "abc");
+  auto locked = reader->lock();
+  ASSERT_NE(locked, nullptr);
+  EXPECT_EQ(read_all(*locked), "abc");
 }
 
 TEST_F(UnitCacheFileTest, ZeroMaxBytesAllowsOnlyEmptyFile) {
@@ -161,15 +177,19 @@ TEST_F(UnitCacheFileTest, ZeroMaxBytesAllowsOnlyEmptyFile) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
 
-  expect_error((*opened)->write("x", 1), ErrorCode::InvalidArgument, "超过缓存文件大小上限");
+  expect_error(writer->write("x", 1), ErrorCode::InvalidArgument, "超过缓存文件大小上限");
   EXPECT_EQ(cache->size(), 0u);
-  ASSERT_TRUE((*opened)->finish().ok());
+  ASSERT_TRUE(writer->finish().ok());
 
   auto reader = cache->open_reader();
   ASSERT_TRUE(reader.ok());
+  auto locked = reader->lock();
+  ASSERT_NE(locked, nullptr);
   char buf[1];
-  auto n = (*reader)->read(buf, sizeof(buf));
+  auto n = locked->read(buf, sizeof(buf));
   ASSERT_TRUE(n.ok());
   EXPECT_EQ(*n, 0u);
 }
@@ -179,16 +199,20 @@ TEST_F(UnitCacheFileTest, ZeroLengthWriteAndReadAreNoOps) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
 
-  auto written = (*opened)->write(nullptr, 0);
+  auto written = writer->write(nullptr, 0);
   ASSERT_TRUE(written.ok());
   EXPECT_EQ(*written, 0u);
-  ASSERT_TRUE((*opened)->finish().ok());
+  ASSERT_TRUE(writer->finish().ok());
 
   auto reader = cache->open_reader();
   ASSERT_TRUE(reader.ok());
+  auto locked = reader->lock();
+  ASSERT_NE(locked, nullptr);
   char buf[1];
-  auto read = (*reader)->read(buf, 0);
+  auto read = locked->read(buf, 0);
   ASSERT_TRUE(read.ok());
   EXPECT_EQ(*read, 0u);
 }
@@ -198,12 +222,16 @@ TEST_F(UnitCacheFileTest, NullBufferIsRejectedWhenLengthPositive) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
-  expect_error((*opened)->write(nullptr, 1), ErrorCode::InvalidArgument, "写入缓冲区为空");
-  ASSERT_TRUE((*opened)->finish().ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
+  expect_error(writer->write(nullptr, 1), ErrorCode::InvalidArgument, "写入缓冲区为空");
+  ASSERT_TRUE(writer->finish().ok());
 
   auto reader = cache->open_reader();
   ASSERT_TRUE(reader.ok());
-  expect_error((*reader)->read(nullptr, 1), ErrorCode::InvalidArgument, "读取缓冲区为空");
+  auto locked = reader->lock();
+  ASSERT_NE(locked, nullptr);
+  expect_error(locked->read(nullptr, 1), ErrorCode::InvalidArgument, "读取缓冲区为空");
 }
 
 TEST_F(UnitCacheFileTest, ReadersHaveIndependentOffsets) {
@@ -211,31 +239,37 @@ TEST_F(UnitCacheFileTest, ReadersHaveIndependentOffsets) {
   ASSERT_NE(cache, nullptr);
   auto opened = cache->open_writer();
   ASSERT_TRUE(opened.ok());
-  ASSERT_TRUE((*opened)->write("abcdef", 6).ok());
-  ASSERT_TRUE((*opened)->finish().ok());
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
+  ASSERT_TRUE(writer->write("abcdef", 6).ok());
+  ASSERT_TRUE(writer->finish().ok());
 
   auto first = cache->open_reader();
   auto second = cache->open_reader();
   ASSERT_TRUE(first.ok());
   ASSERT_TRUE(second.ok());
+  auto first_reader = first->lock();
+  auto second_reader = second->lock();
+  ASSERT_NE(first_reader, nullptr);
+  ASSERT_NE(second_reader, nullptr);
 
   char buf[3];
-  auto n = (*first)->read(buf, sizeof(buf));
+  auto n = first_reader->read(buf, sizeof(buf));
   ASSERT_TRUE(n.ok());
   EXPECT_EQ(*n, 3u);
   EXPECT_EQ(std::string(buf, *n), "abc");
 
-  n = (*second)->read(buf, sizeof(buf));
+  n = second_reader->read(buf, sizeof(buf));
   ASSERT_TRUE(n.ok());
   EXPECT_EQ(*n, 3u);
   EXPECT_EQ(std::string(buf, *n), "abc");
 
-  n = (*first)->read(buf, sizeof(buf));
+  n = first_reader->read(buf, sizeof(buf));
   ASSERT_TRUE(n.ok());
   EXPECT_EQ(*n, 3u);
   EXPECT_EQ(std::string(buf, *n), "def");
 
-  n = (*first)->read(buf, sizeof(buf));
+  n = first_reader->read(buf, sizeof(buf));
   ASSERT_TRUE(n.ok());
   EXPECT_EQ(*n, 0u);
 }
@@ -246,7 +280,9 @@ TEST_F(UnitCacheFileTest, UnfinishedCacheIsStillRemoved) {
     ASSERT_NE(cache, nullptr);
     auto opened = cache->open_writer();
     ASSERT_TRUE(opened.ok());
-    ASSERT_TRUE((*opened)->write("partial", 7).ok());
+    auto writer = opened->lock();
+    ASSERT_NE(writer, nullptr);
+    ASSERT_TRUE(writer->write("partial", 7).ok());
     EXPECT_EQ(file_count(), 1u);
   }
   EXPECT_EQ(file_count(), 0u);
