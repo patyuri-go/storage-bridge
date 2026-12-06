@@ -28,6 +28,7 @@ find_package(CURL CONFIG REQUIRED)            # WebDAV 客户端传输层
 find_package(SOCI CONFIG REQUIRED COMPONENTS PostgreSQL) # 远端 entity 库
 find_package(jsoncpp CONFIG REQUIRED)         # 配置 / REST 载荷
 find_package(OpenSSL REQUIRED)                # 流式 SHA-256 + TLS 后端
+find_package(unofficial-libmagic CONFIG REQUIRED) # 读取流 MIME 探测
 find_package(Threads REQUIRED)
 find_package(GTest CONFIG REQUIRED)           # gtest + gmock（测试目标）
 
@@ -39,6 +40,7 @@ add_library(storage_bridge_core STATIC
   src/scan_job.cpp
   src/hasher.cpp
   src/io/cache_file.cpp
+  src/mime/mime_detector.cpp
   src/storage/adapters.cpp
   src/storage/webdav/config.cpp
   src/storage/webdav/factory.cpp
@@ -61,6 +63,7 @@ target_link_libraries(storage_bridge_core PUBLIC
   OpenSSL::Crypto
   OpenSSL::SSL
   Threads::Threads)
+target_link_libraries(storage_bridge_core PRIVATE unofficial::libmagic::libmagic)
 target_compile_options(storage_bridge_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # 控制器靠 Drogon 反射做静态注册，把 *.cpp 编进可执行文件（而不是静态库），
