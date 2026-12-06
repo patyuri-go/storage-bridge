@@ -134,6 +134,8 @@ int main(int argc, char** argv) {
   web_opts.bind = cfg.server.bind;
   web_opts.port = cfg.server.port;
   web_opts.web_root = cli.web_root;
+  web_opts.cache_dir = cfg.server.cache_dir;
+  web_opts.max_upload_bytes = cfg.server.max_upload_bytes;
 
   // --listen 显式给出时覆盖配置文件
   if (!cli.listen.empty()) {

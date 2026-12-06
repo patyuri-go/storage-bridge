@@ -1,13 +1,23 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
 namespace sb {
 
 class DbPool;
+class IEntityRepository;
 class JobWorker;
 class StorageRegistry;
+
+namespace mime {
+class IMimeDetector;
+}
+
+namespace upload {
+class IUploadTransaction;
+}
 
 namespace storage {
 namespace webdav {
@@ -29,6 +39,11 @@ struct AppContext {
   std::shared_ptr<storage::webdav::IWebDavClient> webdav;
   // 按 storage_id 缓存已构建的源对象；serve() 未注入时启动阶段从数据库构建。
   std::shared_ptr<StorageRegistry> registry;
+  // 上传接口依赖；entity_repository 为空时上传接口返回 501。
+  std::shared_ptr<IEntityRepository> entity_repository;
+  std::shared_ptr<mime::IMimeDetector> mime_detector;
+  std::shared_ptr<upload::IUploadTransaction> uploads;
+  std::uint64_t max_upload_bytes = 32ULL * 1024 * 1024;
 
   static AppContext& instance();
 };

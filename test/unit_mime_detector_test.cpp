@@ -153,5 +153,37 @@ TEST(UnitMimeDetector, PropagatesReaderError) {
   expect_error(detector->detect(reader), ErrorCode::Io, "read failed");
 }
 
+TEST(UnitMimeDetector, BufferDetectsPng) {
+  auto detector = make_detector();
+  ASSERT_NE(detector, nullptr);
+
+  const unsigned char png[] = {
+      0x89, 'P',  'N',  'G',  '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D,
+      'I',  'H',  'D',  'R',  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 'w',  'S',  'D',  'E'};
+  auto info = detector->detect(png, sizeof(png));
+  ASSERT_TRUE(info.ok()) << info.error().to_string();
+  EXPECT_EQ(info->mimeType, "image/png");
+  EXPECT_TRUE(has_extension(*info, "png"));
+}
+
+TEST(UnitMimeDetector, BufferEmptyReturnsOctetStream) {
+  auto detector = make_detector();
+  ASSERT_NE(detector, nullptr);
+
+  auto info = detector->detect(nullptr, 0);
+  ASSERT_TRUE(info.ok()) << info.error().to_string();
+  EXPECT_EQ(info->mimeType, "application/octet-stream");
+  EXPECT_TRUE(has_extension(*info, "bin"));
+}
+
+TEST(UnitMimeDetector, BufferNullWithLengthIsRejected) {
+  auto detector = make_detector();
+  ASSERT_NE(detector, nullptr);
+
+  expect_error(detector->detect(nullptr, 16), ErrorCode::InvalidArgument,
+               "缓冲区为空");
+}
+
 } // namespace
 } // namespace sb

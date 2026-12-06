@@ -1,8 +1,10 @@
 #pragma once
 
 #include "io/byte_io.hpp"
+#include "mime/mime_detector.hpp"
 #include "result.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -21,8 +23,7 @@ class StorageRegistry;
 namespace sb::upload {
 
 struct UploadRequest {
-  std::string storage_id; // 必填，只传 storage_id
-  std::string mime_type;  // 必填；未知 MIME 由管理器返回 InvalidArgument
+  std::string storage_id; // 必填，只传 storage_id；MIME 由服务端探测
 };
 
 enum class UploadAction {
@@ -55,12 +56,16 @@ class IUploadTask {
 public:
   virtual ~IUploadTask() = default;
 
-  // 只能成功打开一次。事务内部持有 writer 的 shared_ptr，这里返回 weak_ptr；
-  // 调用方必须 lock() 后使用，lock() 为空表示任务已销毁/中止。
+  // 只能成功打开一次；第二次返回 Conflict。
+  // 事务内部持有 writer 的 shared_ptr，这里返回 weak_ptr；调用方必须 lock() 后使用。
   virtual Result<std::weak_ptr<io::IByteWriter>> open_writer() = 0;
+
+  // 写流 finish 后才有值；未完成时返回 nullopt，探测失败返回错误。
+  virtual Result<std::optional<mime::MimeInfo>> mime_info() = 0;
 
   // 必须在 writer.finish() 成功后调用；返回的 future 携带最终结果。
   // 重复调用返回同一个 shared_future。
+  // 非图片/未知 MIME 在入线程池前直接返回 NotSupported。
   virtual Result<UploadFuture> commit() = 0;
 
   // 幂等；提交开始后返回 Conflict。清理失败只记日志，不改变返回值。
@@ -85,12 +90,24 @@ public:
   virtual Status remove(const std::string& task_id) = 0;
 };
 
+// 管理器构造参数。
+struct UploadTransactionOptions {
+  std::filesystem::path cache_dir;
+  std::optional<std::uint64_t> max_bytes;
+  std::size_t threads = 2;
+  // 后台清理扫描间隔。
+  std::chrono::milliseconds sweep_interval{30000};
+  // 非终态任务空闲多久后 abort + remove。
+  std::chrono::milliseconds idle_ttl{600000};
+  // 终态任务保留多久后 remove。
+  std::chrono::milliseconds terminal_ttl{600000};
+};
+
 // 创建基于本地缓存 + 内部线程池的上传任务管理器。
-// registry/repository 由调用方保证生命周期；repository 的线程/连接归属也由调用方保证。
+// registry/repository/detector 由调用方保证生命周期；repository 的线程/连接归属也由调用方保证。
 Result<std::unique_ptr<IUploadTransaction>> make_file_upload_transaction(
     StorageRegistry& registry, IEntityRepository& repository,
-    std::filesystem::path cache_dir,
-    std::optional<std::uint64_t> max_bytes = std::nullopt,
-    std::size_t threads = 2);
+    std::shared_ptr<mime::IMimeDetector> detector,
+    UploadTransactionOptions options);
 
 } // namespace sb::upload

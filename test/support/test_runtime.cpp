@@ -4,6 +4,8 @@
 #include "pg_store.hpp"
 #include "storage/webdav/factory.hpp"
 #include "storage_registry/storage_registry.hpp"
+#include "support/fake_entity_repository.hpp"
+#include "support/fake_upload.hpp"
 #include "support/http_client.hpp"
 #include "support/mock_database.hpp"
 #include "support/mock_webdav.hpp"
@@ -20,6 +22,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -28,6 +31,8 @@
 namespace sb::test {
 
 namespace {
+
+namespace fs = std::filesystem;
 
 int reserve_port() {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -50,6 +55,33 @@ int reserve_port() {
   ::close(fd);
   return ntohs(addr.sin_port);
 }
+
+// webdav 走真实工厂；type == "upload-fake" 走内存假存储，供上传集成测试使用。
+class CompositeFactory final : public storage::ISourceFactory {
+public:
+  CompositeFactory(std::shared_ptr<MockWebDav> webdav,
+                   std::shared_ptr<FakeUploadStore> uploads)
+      : webdav_(std::move(webdav)), uploads_(std::move(uploads)) {}
+
+  Status validate(const storage::StorageSpec& spec) override {
+    if (spec.type == "upload-fake") {
+      return uploads_.validate(spec);
+    }
+    return webdav_.validate(spec);
+  }
+
+  Result<std::shared_ptr<storage::IStorageSource>>
+  create(const storage::StorageSpec& spec) override {
+    if (spec.type == "upload-fake") {
+      return uploads_.create(spec);
+    }
+    return webdav_.create(spec);
+  }
+
+private:
+  webdav::WebDavSourceFactory webdav_;
+  FakeUploadFactory uploads_;
+};
 
 } // namespace
 
@@ -97,6 +129,12 @@ void TestRuntime::reset_mocks() {
   if (registry_ != nullptr) {
     registry_->clear();
   }
+  if (repository_ != nullptr) {
+    repository_->reset();
+  }
+  if (upload_store_ != nullptr) {
+    upload_store_->clear();
+  }
   install_defaults();
 }
 
@@ -143,11 +181,22 @@ Status TestRuntime::start() {
   opts.port = port_;
   opts.web_root = std::string(SB_SOURCE_DIR) + "/web";
   opts.install_signal_handlers = false;
+  opts.max_upload_bytes = 64 * 1024;
+
+  cache_dir_ = fs::temp_directory_path() /
+               ("sb_test_upload_cache_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(cache_dir_, ec);
+  fs::create_directories(cache_dir_, ec);
+  opts.cache_dir = cache_dir_;
 
   web::AppContext::instance().webdav = webdav_;
-  registry_ = std::make_shared<StorageRegistry>(
-      std::make_shared<webdav::WebDavSourceFactory>(webdav_));
+  upload_store_ = std::make_shared<FakeUploadStore>();
+  repository_ = std::make_shared<FakeEntityRepository>();
+  registry_ = std::make_shared<StorageRegistry>(std::make_shared<CompositeFactory>(
+      webdav_, upload_store_));
   web::AppContext::instance().registry = registry_;
+  web::AppContext::instance().entity_repository = repository_;
 
   serve_returned_ = false;
   serve_error_.clear();
@@ -203,8 +252,18 @@ void TestRuntime::stop() {
   web::AppContext::instance().jobs = nullptr;
   web::AppContext::instance().webdav.reset();
   web::AppContext::instance().registry.reset();
+  web::AppContext::instance().entity_repository.reset();
+  web::AppContext::instance().mime_detector.reset();
+  web::AppContext::instance().uploads.reset();
   registry_.reset();
   webdav_.reset();
+  repository_.reset();
+  upload_store_.reset();
+  if (!cache_dir_.empty()) {
+    std::error_code ec;
+    fs::remove_all(cache_dir_, ec);
+    cache_dir_.clear();
+  }
   db_ = nullptr;
   started_ = false;
 }
@@ -214,5 +273,9 @@ MockDatabase& TestRuntime::db() { return *db_; }
 MockWebDav& TestRuntime::webdav() { return *webdav_; }
 
 StorageRegistry& TestRuntime::registry() { return *registry_; }
+
+FakeEntityRepository& TestRuntime::repository() { return *repository_; }
+
+FakeUploadStore& TestRuntime::upload_store() { return *upload_store_; }
 
 } // namespace sb::test

@@ -136,4 +136,12 @@ Result<std::string> extension_for_mime(const std::string& mime) {
   return it->second;
 }
 
+bool is_allowed_image_mime(const std::string& mime) {
+  static const std::unordered_map<std::string, bool> kAllowed = {
+      {"image/jpeg", true}, {"image/png", true},  {"image/gif", true},
+      {"image/webp", true}, {"image/bmp", true},  {"image/tiff", true},
+  };
+  return kAllowed.find(mime) != kAllowed.end();
+}
+
 } // namespace sb::upload

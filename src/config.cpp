@@ -40,6 +40,19 @@ Result<int> json_int(const Json::Value& j, const char* key, int def, const std::
   return v.asInt();
 }
 
+Result<std::uint64_t> json_uint64(const Json::Value& j, const char* key, std::uint64_t def,
+                                  const std::string& path) {
+  if (!j.isMember(key) || j[key].isNull()) {
+    return def;
+  }
+  const Json::Value& v = j[key];
+  if (!is_integral(v) || (v.isInt() && v.asInt() < 0) ||
+      (v.isInt64() && v.asInt64() < 0)) {
+    return err(ErrorCode::Config, cat("配置项 '", key, "' 必须是非负整数"), "", path);
+  }
+  return static_cast<std::uint64_t>(v.asUInt64());
+}
+
 } // namespace
 
 std::string DbConfig::conninfo() const {
@@ -162,6 +175,16 @@ Result<LoadedConfig> load_config(const std::string& path) {
     if (out.server.db_threads < 1 || out.server.db_threads > 64) {
       return err(ErrorCode::Config, "配置项 'server.db_threads' 必须在 1..64", "", path);
     }
+
+    auto cache_dir = json_string(srv, "cache_dir", out.server.cache_dir, path);
+    if (!cache_dir)
+      return cache_dir.error();
+    out.server.cache_dir = cache_dir->empty() ? std::string("uploads/tmp") : *cache_dir;
+
+    auto max_upload = json_uint64(srv, "max_upload_bytes", out.server.max_upload_bytes, path);
+    if (!max_upload)
+      return max_upload.error();
+    out.server.max_upload_bytes = *max_upload;
   }
 
   // 密码优先级：环境变量 > 配置文件（避免把生产密码提交进仓库）
@@ -186,6 +209,8 @@ Result<std::string> config_dump_redacted(const LoadedConfig& loaded) {
   server["port"] = loaded.server.port;
   server["scan_threads"] = loaded.server.scan_threads;
   server["db_threads"] = loaded.server.db_threads;
+  server["cache_dir"] = loaded.server.cache_dir;
+  server["max_upload_bytes"] = Json::Value::UInt64(loaded.server.max_upload_bytes);
   root["server"] = server;
 
   Json::Value database(Json::objectValue);

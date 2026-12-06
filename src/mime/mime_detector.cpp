@@ -138,6 +138,38 @@ struct LibmagicMimeDetector::Impl {
       magic_close(extension);
     }
   }
+
+  // reader 版与 buffer 版共用：把前缀字节交给 libmagic 并归一结果。
+  Result<MimeInfo> detect(const void* data, std::size_t len) {
+    if (len == 0) {
+      MimeInfo info;
+      info.mimeType = "application/octet-stream";
+      info.extensions = fallback_extensions(info.mimeType);
+      return info;
+    }
+
+    std::lock_guard<std::mutex> lock(mu);
+    const char* raw_mime = magic_buffer(mime, data, len);
+    if (raw_mime == nullptr) {
+      return err(ErrorCode::Internal, "MIME 探测失败", magic_error_text(mime));
+    }
+
+    std::string type = normalize_mime(raw_mime);
+    if (type.empty() || type.find('/') == std::string::npos) {
+      return err(ErrorCode::Internal, "MIME 探测结果不合法", type);
+    }
+
+    const char* raw_extensions = magic_buffer(extension, data, len);
+    std::vector<std::string> extensions = parse_extensions(raw_extensions);
+    for (const auto& ext : fallback_extensions(type)) {
+      append_extension(extensions, ext);
+    }
+
+    MimeInfo info;
+    info.mimeType = std::move(type);
+    info.extensions = std::move(extensions);
+    return info;
+  }
 };
 
 LibmagicMimeDetector::LibmagicMimeDetector(std::unique_ptr<Impl> impl)
@@ -192,34 +224,14 @@ Result<MimeInfo> LibmagicMimeDetector::detect(io::IByteReader& reader) {
     total += *got;
   }
 
-  if (total == 0) {
-    MimeInfo info;
-    info.mimeType = "application/octet-stream";
-    info.extensions = fallback_extensions(info.mimeType);
-    return info;
-  }
+  return impl_->detect(buffer.data(), total);
+}
 
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  const char* raw_mime = magic_buffer(impl_->mime, buffer.data(), total);
-  if (raw_mime == nullptr) {
-    return err(ErrorCode::Internal, "MIME 探测失败", magic_error_text(impl_->mime));
+Result<MimeInfo> LibmagicMimeDetector::detect(const void* data, std::size_t len) {
+  if (data == nullptr && len > 0) {
+    return err(ErrorCode::InvalidArgument, "MIME 探测缓冲区为空");
   }
-
-  std::string mime = normalize_mime(raw_mime);
-  if (mime.empty() || mime.find('/') == std::string::npos) {
-    return err(ErrorCode::Internal, "MIME 探测结果不合法", mime);
-  }
-
-  const char* raw_extensions = magic_buffer(impl_->extension, buffer.data(), total);
-  std::vector<std::string> extensions = parse_extensions(raw_extensions);
-  for (const auto& ext : fallback_extensions(mime)) {
-    append_extension(extensions, ext);
-  }
-
-  MimeInfo info;
-  info.mimeType = std::move(mime);
-  info.extensions = std::move(extensions);
-  return info;
+  return impl_->detect(data, len);
 }
 
 } // namespace sb::mime

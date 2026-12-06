@@ -2,6 +2,8 @@
 
 #include "result.hpp"
 
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -19,6 +21,10 @@ struct ServerOptions {
   std::string web_root = "web";
   // 测试进程内服务时关闭，避免 CTest 的超时信号只退出服务不退出进程。
   bool install_signal_handlers = true;
+  // 上传缓存目录；空则用 uploads/tmp
+  std::filesystem::path cache_dir;
+  // 单次上传允许的最大字节数（同时作为 Drogon 全局 body 上限）
+  std::uint64_t max_upload_bytes = 32ULL * 1024 * 1024;
 };
 
 // 启动 HTTP 服务（阻塞，直到 app().quit()）。
@@ -29,6 +35,9 @@ struct ServerOptions {
 //   POST /api/storages               create=true 新建 / create=false 更新
 //   GET  /api/storages/{id}/files    列目录（?path=/a/b）
 //   POST /api/storages/{id}/scans    入队扫描，202
+//   POST /api/storages/{id}/uploads  创建上传任务，201
+//   PUT  /api/uploads/{id}/content   流式上传原始字节，204
+//   POST /api/uploads/{id}/commit    确认上传，200
 //   GET  /api/entities/{id}/content  流式下载文件内容（支持单段 Range）
 //   GET  /api/health                 200 ok / 503 degraded
 //

@@ -13,4 +13,7 @@ Result<std::string> normalize_mime(const std::string& raw);
 // 输出保证是小写 [a-z0-9]{1,16}，不带前导点。
 Result<std::string> extension_for_mime(const std::string& mime);
 
+// 上传接口只接受这几种图片；SVG 等可执行/脚本类型一律拒绝。
+bool is_allowed_image_mime(const std::string& mime);
+
 } // namespace sb::upload

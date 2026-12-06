@@ -2,6 +2,7 @@
 
 #include "result.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace sb {
@@ -30,6 +31,10 @@ struct ServerConfig {
   int scan_threads = 4;
   // 数据库连接池的线程数（1..64），每条线程独占一个连接
   int db_threads = 8;
+  // 上传缓存目录；空字符串回落到默认值
+  std::string cache_dir = "uploads/tmp";
+  // 单次上传允许的最大字节数
+  std::uint64_t max_upload_bytes = 32ULL * 1024 * 1024;
 };
 
 struct LoadedConfig {

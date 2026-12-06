@@ -1,5 +1,6 @@
 #include "entity_repository.hpp"
 #include "io/byte_io.hpp"
+#include "mime/mime_detector.hpp"
 #include "storage/source.hpp"
 #include "storage/source_factory.hpp"
 #include "storage/spec.hpp"
@@ -10,15 +11,20 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace sb::upload {
 namespace {
@@ -28,8 +34,18 @@ namespace fs = std::filesystem;
 constexpr const char* kStorageId = "11111111-1111-1111-1111-111111111111";
 constexpr const char* kExistingId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 constexpr const char* kNewId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-constexpr const char* kHelloSha =
-    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+// 一个最小的合法 PNG（1x1），libmagic 能识别为 image/png。
+constexpr std::array<std::uint8_t, 68> kPng = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+    0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+
+constexpr const char* kPngSha =
+    "2aa4fa20701cdd6d8d56046069001186b5267e3ee7d0ef618ad2f4a683723e11";
 
 class FakeUploadWriter final : public io::IByteWriter {
 public:
@@ -127,11 +143,13 @@ private:
   std::shared_ptr<FakeSource> source_;
 };
 
+// commit 在管理器线程池里执行，所以仓库必须自己线程安全。
 class FakeRepository final : public IEntityRepository {
 public:
   Result<std::optional<std::string>>
   find_location_by_sha(const std::string& storage_id,
                        const std::string& sha256) override {
+    std::lock_guard<std::mutex> lock(mu);
     const auto entity = entities.find(sha256);
     if (entity == entities.end()) {
       return std::optional<std::string>{};
@@ -147,6 +165,7 @@ public:
 
   Result<std::optional<EntityRef>>
   find_entity_by_sha(const std::string& sha256) override {
+    std::lock_guard<std::mutex> lock(mu);
     const auto it = entities.find(sha256);
     if (it == entities.end()) {
       return std::optional<EntityRef>{};
@@ -156,9 +175,12 @@ public:
 
   Status with_transaction(
       const std::function<Status(IEntityRepository&)>& body) override {
-    ++transaction_calls;
-    if (fail_transaction) {
-      return err(ErrorCode::Postgres, "模拟数据库事务失败");
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      ++transaction_calls;
+      if (fail_transaction) {
+        return err(ErrorCode::Postgres, "模拟数据库事务失败");
+      }
     }
     return body(*this);
   }
@@ -166,6 +188,7 @@ public:
   Result<EntityRef> find_or_create_entity(const std::string& sha256,
                                           std::uint64_t size,
                                           const std::string& mime_type) override {
+    std::lock_guard<std::mutex> lock(mu);
     if (fail_create) {
       return err(ErrorCode::Postgres, "模拟实体写入失败");
     }
@@ -181,6 +204,7 @@ public:
   Status upsert_location(const std::string& entity_id,
                          const std::string& storage_id,
                          const std::string& key) override {
+    std::lock_guard<std::mutex> lock(mu);
     if (fail_upsert) {
       return err(ErrorCode::Postgres, "模拟 location 写入失败");
     }
@@ -188,6 +212,23 @@ public:
     return {};
   }
 
+  bool has_location(const std::string& storage_id, const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu);
+    return locations.count({storage_id, key}) > 0;
+  }
+
+  std::string location_entity(const std::string& storage_id,
+                              const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu);
+    return locations.at({storage_id, key});
+  }
+
+  int transaction_count() {
+    std::lock_guard<std::mutex> lock(mu);
+    return transaction_calls;
+  }
+
+  std::mutex mu;
   std::map<std::string, EntityRef> entities;
   std::map<std::pair<std::string, std::string>, std::string> locations;
   bool fail_transaction = false;
@@ -207,6 +248,10 @@ protected:
     fs::remove_all(dir_, ec);
     fs::create_directories(dir_, ec);
     ASSERT_FALSE(ec) << ec.message();
+
+    auto detector = mime::LibmagicMimeDetector::create();
+    ASSERT_TRUE(detector.ok()) << detector.error().message;
+    detector_ = std::move(*detector);
 
     source_ = std::make_shared<FakeSource>();
     repository_ = std::make_unique<FakeRepository>();
@@ -228,15 +273,24 @@ protected:
     fs::remove_all(dir_, ec);
   }
 
-  void make_manager(std::size_t threads = 2) {
-    auto created = make_file_upload_transaction(*registry_, *repository_, dir_,
-                                                std::nullopt, threads);
+  UploadTransactionOptions options() {
+    UploadTransactionOptions opts;
+    opts.cache_dir = dir_;
+    opts.threads = 2;
+    return opts;
+  }
+
+  void make_manager(UploadTransactionOptions opts) {
+    auto created = make_file_upload_transaction(*registry_, *repository_,
+                                               detector_, std::move(opts));
     ASSERT_TRUE(created.ok()) << created.error().message;
     manager_ = std::move(*created);
   }
 
-  std::shared_ptr<IUploadTask> make_task(const std::string& mime = "text/plain") {
-    auto id = manager_->create({kStorageId, mime});
+  void make_manager() { make_manager(options()); }
+
+  std::shared_ptr<IUploadTask> make_task() {
+    auto id = manager_->create({kStorageId});
     if (!id.ok()) {
       ADD_FAILURE() << id.error().message;
       return nullptr;
@@ -274,7 +328,12 @@ protected:
     return (*future).get();
   }
 
+  std::string png_bytes() {
+    return std::string(reinterpret_cast<const char*>(kPng.data()), kPng.size());
+  }
+
   fs::path dir_;
+  std::shared_ptr<mime::IMimeDetector> detector_;
   std::shared_ptr<FakeSource> source_;
   std::unique_ptr<FakeRepository> repository_;
   std::unique_ptr<StorageRegistry> registry_;
@@ -284,13 +343,13 @@ protected:
 TEST_F(UnitUploadTransactionTest, CreateValidatesAndStoresTask) {
   make_manager();
 
-  expect_error(manager_->create({"not-a-uuid", "text/plain"}),
-               ErrorCode::InvalidArgument, "storage_id");
-  expect_error(manager_->create({kStorageId, "application/x-nope"}),
-               ErrorCode::InvalidArgument, "未知 MIME");
+  expect_error(manager_->create({"not-a-uuid"}), ErrorCode::InvalidArgument,
+               "storage_id");
+  expect_error(manager_->create({"99999999-9999-9999-9999-999999999999"}),
+               ErrorCode::NotFound);
   expect_error(manager_->get("missing"), ErrorCode::NotFound, "不存在");
 
-  auto id = manager_->create({kStorageId, "text/plain; charset=utf-8"});
+  auto id = manager_->create({kStorageId});
   ASSERT_TRUE(id.ok()) << id.error().message;
   EXPECT_EQ(id->size(), 32u);
   EXPECT_TRUE(std::all_of(id->begin(), id->end(), [](char c) {
@@ -310,52 +369,57 @@ TEST_F(UnitUploadTransactionTest, UploadsAndRecordsLocation) {
   auto task = make_task();
   ASSERT_NE(task, nullptr);
 
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
   EXPECT_EQ(task->state(), UploadTaskState::Written);
+
+  auto info = task->mime_info();
+  ASSERT_TRUE(info.ok()) << info.error().message;
+  ASSERT_TRUE(info->has_value());
+  EXPECT_EQ((*info)->mimeType, "image/png");
 
   auto result = commit_task(task);
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result->action, UploadAction::Uploaded);
   EXPECT_EQ(result->entity_id, kNewId);
-  EXPECT_EQ(result->sha256, kHelloSha);
-  EXPECT_EQ(result->size, 5u);
+  EXPECT_EQ(result->sha256, kPngSha);
+  EXPECT_EQ(result->size, kPng.size());
   EXPECT_EQ(task->state(), UploadTaskState::Committed);
 
-  const std::string final_key = cat("/", result->entity_id, ".txt");
+  const std::string final_key = cat("/", result->entity_id, ".png");
   ASSERT_EQ(source_->objects.count(final_key), 1u);
-  EXPECT_EQ(source_->objects.at(final_key), "hello");
+  EXPECT_EQ(source_->objects.at(final_key), png_bytes());
   EXPECT_EQ(source_->objects.size(), 1u);
-  ASSERT_EQ(repository_->locations.count({kStorageId, final_key}), 1u);
-  EXPECT_EQ(repository_->locations.at({kStorageId, final_key}), kNewId);
-  EXPECT_EQ(repository_->transaction_calls, 1);
+  EXPECT_TRUE(repository_->has_location(kStorageId, final_key));
+  EXPECT_EQ(repository_->location_entity(kStorageId, final_key), kNewId);
+  EXPECT_EQ(repository_->transaction_count(), 1);
 }
 
 TEST_F(UnitUploadTransactionTest, ReusesExistingLocationWithoutUpload) {
-  repository_->entities[kHelloSha] = EntityRef{kExistingId, 5, "text/plain"};
-  repository_->locations[{kStorageId, "/old.txt"}] = kExistingId;
+  repository_->entities[kPngSha] = EntityRef{kExistingId, kPng.size(), "image/png"};
+  repository_->locations[{kStorageId, "/old.png"}] = kExistingId;
 
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto result = commit_task(task);
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result->action, UploadAction::Reused);
   EXPECT_EQ(result->entity_id, kExistingId);
-  EXPECT_EQ(result->sha256, kHelloSha);
+  EXPECT_EQ(result->sha256, kPngSha);
   EXPECT_EQ(source_->open_calls, 0);
   EXPECT_TRUE(source_->objects.empty());
-  EXPECT_EQ(repository_->transaction_calls, 0);
+  EXPECT_EQ(repository_->transaction_count(), 0);
 }
 
 TEST_F(UnitUploadTransactionTest, RejectsSizeMismatchBeforeUpload) {
-  repository_->entities[kHelloSha] = EntityRef{kExistingId, 4, "text/plain"};
+  repository_->entities[kPngSha] = EntityRef{kExistingId, kPng.size() - 1, "image/png"};
 
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
@@ -371,7 +435,7 @@ TEST_F(UnitUploadTransactionTest, UploadFailureCleansTemporaryObject) {
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
@@ -386,7 +450,7 @@ TEST_F(UnitUploadTransactionTest, MoveFailureCleansTemporaryObject) {
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
@@ -401,13 +465,74 @@ TEST_F(UnitUploadTransactionTest, DbFailureCleansFinalObject) {
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Postgres);
   EXPECT_TRUE(source_->objects.empty());
   EXPECT_EQ(task->state(), UploadTaskState::Failed);
+}
+
+TEST_F(UnitUploadTransactionTest, NonImageCommitIsRejectedBeforeUpload) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(write_task(task, "hello world").ok());
+
+  auto info = task->mime_info();
+  ASSERT_TRUE(info.ok()) << info.error().message;
+  ASSERT_TRUE(info->has_value());
+  EXPECT_EQ((*info)->mimeType, "text/plain");
+
+  expect_error(task->commit(), ErrorCode::NotSupported, "只接受图片上传");
+  EXPECT_EQ(source_->open_calls, 0);
+  EXPECT_TRUE(source_->objects.empty());
+  EXPECT_EQ(repository_->transaction_count(), 0);
+  EXPECT_EQ(task->state(), UploadTaskState::Written);
+}
+
+TEST_F(UnitUploadTransactionTest, MimeInfoIsEmptyBeforeFinish) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto before = task->mime_info();
+  ASSERT_TRUE(before.ok()) << before.error().message;
+  EXPECT_FALSE(before->has_value());
+
+  auto opened = task->open_writer();
+  ASSERT_TRUE(opened.ok()) << opened.error().message;
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
+  ASSERT_TRUE(writer->write(kPng.data(), 16).ok());
+
+  auto mid = task->mime_info();
+  ASSERT_TRUE(mid.ok()) << mid.error().message;
+  EXPECT_FALSE(mid->has_value());
+}
+
+TEST_F(UnitUploadTransactionTest, SecondOpenWriterReturnsConflict) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto first = task->open_writer();
+  ASSERT_TRUE(first.ok()) << first.error().message;
+  expect_error(task->open_writer(), ErrorCode::Conflict, "打开过写流");
+}
+
+TEST_F(UnitUploadTransactionTest, CommitBeforeFinishReturnsConflict) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  auto opened = task->open_writer();
+  ASSERT_TRUE(opened.ok()) << opened.error().message;
+  auto writer = opened->lock();
+  ASSERT_NE(writer, nullptr);
+  ASSERT_TRUE(writer->write(kPng.data(), kPng.size()).ok());
+
+  expect_error(task->commit(), ErrorCode::Conflict, "尚未完成");
 }
 
 TEST_F(UnitUploadTransactionTest, AbortRejectsWriterAndCommit) {
@@ -428,9 +553,9 @@ TEST_F(UnitUploadTransactionTest, AbortRejectsWriterAndCommit) {
   EXPECT_TRUE(task->abort().ok());
 }
 
-TEST_F(UnitUploadTransactionTest, WriterOutlivesTaskAndFailsAfterAbort) {
+TEST_F(UnitUploadTransactionTest, WriterOutlivesTaskAndFailsAfterRemove) {
   make_manager();
-  auto id = manager_->create({kStorageId, "text/plain"});
+  auto id = manager_->create({kStorageId});
   ASSERT_TRUE(id.ok()) << id.error().message;
   auto task = manager_->get(*id);
   ASSERT_TRUE(task.ok()) << task.error().message;
@@ -451,7 +576,7 @@ TEST_F(UnitUploadTransactionTest, RepeatedCommitReturnsSameResult) {
   make_manager();
   auto task = make_task();
   ASSERT_NE(task, nullptr);
-  ASSERT_TRUE(write_task(task, "hello").ok());
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
 
   auto first = task->commit();
   ASSERT_TRUE(first.ok()) << first.error().message;
@@ -467,6 +592,38 @@ TEST_F(UnitUploadTransactionTest, RepeatedCommitReturnsSameResult) {
   EXPECT_EQ(first_result->sha256, second_result->sha256);
   EXPECT_EQ(first_result->size, second_result->size);
   EXPECT_EQ(first_result->action, second_result->action);
+}
+
+TEST_F(UnitUploadTransactionTest, SweeperRemovesIdleTask) {
+  auto opts = options();
+  opts.sweep_interval = std::chrono::milliseconds(10);
+  opts.idle_ttl = std::chrono::milliseconds(20);
+  opts.terminal_ttl = std::chrono::milliseconds(20);
+  make_manager(opts);
+
+  auto id = manager_->create({kStorageId});
+  ASSERT_TRUE(id.ok()) << id.error().message;
+
+  for (int i = 0; i < 100; ++i) {
+    if (!manager_->get(*id).ok()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  expect_error(manager_->get(*id), ErrorCode::NotFound, "不存在");
+}
+
+TEST_F(UnitUploadTransactionTest, SweeperKeepsActiveTask) {
+  auto opts = options();
+  opts.sweep_interval = std::chrono::milliseconds(10);
+  opts.idle_ttl = std::chrono::milliseconds(500);
+  opts.terminal_ttl = std::chrono::milliseconds(500);
+  make_manager(opts);
+
+  auto id = manager_->create({kStorageId});
+  ASSERT_TRUE(id.ok()) << id.error().message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_TRUE(manager_->get(*id).ok());
 }
 
 } // namespace
