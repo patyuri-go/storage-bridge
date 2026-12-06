@@ -32,9 +32,10 @@ class IUploadTransaction {
 public:
   virtual ~IUploadTransaction() = default;
 
-  // 只能成功打开一次。返回非拥有指针，调用方不得 delete。
-  // 指针在事务析构前有效；commit()/abort() 后不得继续使用。
-  virtual Result<io::IByteWriter*> open_writer() = 0;
+  // 只能成功打开一次。事务内部持有 writer 的 shared_ptr，这里返回 weak_ptr；
+  // 调用方必须 lock() 后使用，lock() 为空表示事务已销毁/中止。
+  // 已 lock 的 writer 可以比事务活得更久，但 abort 后 write()/finish() 返回错误。
+  virtual Result<std::weak_ptr<io::IByteWriter>> open_writer() = 0;
 
   // 必须在 writer.finish() 成功后调用。
   // 成功后可重复调用，返回同一个 UploadResult。
