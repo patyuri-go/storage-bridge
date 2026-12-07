@@ -92,11 +92,11 @@ void UploadController::write(const drogon::HttpRequestPtr& req,
   }
   auto task = std::move(*task_result);
 
-  // 声明长度已经超限：不必读取请求体。
-  // chunked 请求 realContentLength() 为 -1，交给缓存层的上限判定。
+  // Content-Length 已声明时先做上限预判；chunked 的 realContentLength() 值
+  // 因 Drogon 版本而异，真正的上限由后续写盘层校验。
   const auto declared_length = req->realContentLength();
-  if (declared_length >= 0 &&
-      static_cast<std::uint64_t>(declared_length) > ctx.max_upload_bytes) {
+  const bool chunked = declared_length == static_cast<std::size_t>(-1);
+  if (!chunked && static_cast<std::uint64_t>(declared_length) > ctx.max_upload_bytes) {
     (void)task->abort();
     callback(error_response(err(ErrorCode::TooLarge, "上传内容超过大小上限",
                                 cat("上限 ", std::to_string(ctx.max_upload_bytes),
