@@ -41,6 +41,9 @@ std::string percentDecode(const std::string& text);
 // 由 base 的 scheme/host/port 与已编码路径拼出完整 URL
 std::string buildUrl(const Url& base, const std::string& encoded_path);
 
+// 对路径里的空格做百分号编码（libcurl 会拒绝含空格的 URL）
+std::string encodeSpaces(const std::string& path);
+
 // RFC 1123 时间（Wed, 24 Jun 2026 03:17:54 GMT）→ epoch 秒；失败返回 0
 std::int64_t httpDateToEpoch(const std::string& text);
 
@@ -83,6 +86,23 @@ struct Stream {
 Stream openStream(const Url& base, const std::string& path, const std::vector<std::string>& extra,
                   const ClientOptions& opts = {});
 
+// 流式上传句柄：后台线程执行 PUT，调用方通过 write() 逐块送入数据。
+// write() 会阻塞（有界队列，满了等传输线程消费），因此不能在 Drogon IO 线程调用。
+// finish() 关闭请求体、等待传输结束并返回 HTTP 状态码（0 = 连接/传输失败）。
+// 未 finish() 就销毁等价于 abort()。
+struct Upload {
+  // 返回本次接收的字节数；<0 表示上传已中止或失败。
+  std::function<long long(const char* buf, std::size_t n)> write;
+  // 幂等；返回最终 HTTP 状态码，0 表示连接/传输失败。
+  std::function<int()> finish;
+  // 幂等中止；可在任意线程调用。
+  std::function<void()> abort;
+};
+
+// 打开一个流式 PUT（Content-Length 由 content_length 决定，不使用 chunked）。
+Upload openUpload(const Url& base, const std::string& path, const std::vector<std::string>& extra,
+                  std::uint64_t content_length, const ClientOptions& opts = {});
+
 // 同步 HTTP/1.1 客户端：一次请求一条连接（Connection: close）
 class Client {
 public:
@@ -107,11 +127,20 @@ public:
   virtual Response propfind(const Url& base, const std::string& path, int depth,
                             const ClientOptions& opts) = 0;
   virtual Stream open_stream(const Url& base, const std::string& path,
-                             const std::vector<std::string>& extra,
+                             const std::vector<std::string>& extra, const ClientOptions& opts) = 0;
+
+  // 任意方法的同步请求（MKCOL/MOVE/DELETE/PUT 等）。
+  virtual Response request(const Url& base, const std::string& path, const std::string& method,
+                           const std::vector<std::string>& extra, const std::string& body,
+                           const ClientOptions& opts) = 0;
+
+  // 流式 PUT；实现负责后台传输与有界缓冲。
+  virtual Upload open_upload(const Url& base, const std::string& path,
+                             const std::vector<std::string>& extra, std::uint64_t content_length,
                              const ClientOptions& opts) = 0;
 };
 
-// 默认实现：直接调用本文件的 Client / openStream。
+// 默认实现：直接调用本文件的 Client / openStream / openUpload。
 class CurlWebDavClient final : public IWebDavClient {
 public:
   Response propfind(const Url& base, const std::string& path, int depth,
@@ -120,9 +149,20 @@ public:
   }
 
   Stream open_stream(const Url& base, const std::string& path,
-                     const std::vector<std::string>& extra,
-                     const ClientOptions& opts) override {
+                     const std::vector<std::string>& extra, const ClientOptions& opts) override {
     return openStream(base, path, extra, opts);
+  }
+
+  Response request(const Url& base, const std::string& path, const std::string& method,
+                   const std::vector<std::string>& extra, const std::string& body,
+                   const ClientOptions& opts) override {
+    return Client(base, opts).request(method, path, extra, body);
+  }
+
+  Upload open_upload(const Url& base, const std::string& path,
+                     const std::vector<std::string>& extra, std::uint64_t content_length,
+                     const ClientOptions& opts) override {
+    return openUpload(base, path, extra, content_length, opts);
   }
 };
 

@@ -41,8 +41,7 @@ public:
 class IObjectReader {
 public:
   virtual ~IObjectReader() = default;
-  virtual Result<std::size_t> read_at(std::int64_t offset, void* buf,
-                                      std::size_t len) = 0;
+  virtual Result<std::size_t> read_at(std::int64_t offset, void* buf, std::size_t len) = 0;
 };
 
 // 打开随机读取句柄。打开时负责拒绝目录。
@@ -73,8 +72,8 @@ public:
 class IStreamable {
 public:
   virtual ~IStreamable() = default;
-  virtual Result<std::unique_ptr<IObjectStream>> open_stream(
-      const std::string& key, std::int64_t offset = 0) = 0;
+  virtual Result<std::unique_ptr<IObjectStream>> open_stream(const std::string& key,
+                                                             std::int64_t offset = 0) = 0;
 };
 
 struct UploadOptions {
@@ -87,19 +86,26 @@ struct UploadOptions {
   bool temporary = false;
 };
 
+// 同 storage 内移动的选项。
+struct MoveOptions {
+  bool overwrite = false;
+  bool create_parents = false;
+};
+
 // 流式写入能力。key 语义与读取接口一致：存储根相对路径。
 class IUploadable {
 public:
   virtual ~IUploadable() = default;
   // 目标已存在且 !overwrite -> Conflict；父目录不存在且 !create_parents ->
   // NotFound；create_parents=true 时由实现尽力创建父目录。
-  virtual Result<std::unique_ptr<io::IByteWriter>> open_write(
-      const std::string& key, const UploadOptions& options) = 0;
+  virtual Result<std::unique_ptr<io::IByteWriter>> open_write(const std::string& key,
+                                                              const UploadOptions& options) = 0;
 
   // 同 storage 内移动。源不存在 -> NotFound；目标存在且 !overwrite ->
-  // Conflict；overwrite=true 时直接替换。
+  // Conflict；overwrite=true 时直接替换。create_parents=true 时实现会尽力
+  // 创建目标父目录。
   virtual Status move(const std::string& from, const std::string& to,
-                      bool overwrite = false) = 0;
+                      const MoveOptions& options = MoveOptions{}) = 0;
 
   // 删除单个对象。key 不存在视为成功（幂等）。
   virtual Status remove(const std::string& key) = 0;
@@ -118,7 +124,7 @@ public:
   // 发一次 GET + Range: bytes=0-(probe_bytes-1)，跟随重定向、读满 probe_bytes
   // 字节，并返回最终 URL 与响应头里的大小；probe_bytes 由调用方决定。
   virtual Result<RedirectTarget> redirect_target(const std::string& key,
-                                                  std::size_t probe_bytes) = 0;
+                                                 std::size_t probe_bytes) = 0;
 };
 
 // 兼容 file API 的 path/uri 字段，不参与读取能力判断。

@@ -52,7 +52,8 @@ using UploadFuture = std::shared_future<Result<UploadResult>>;
 using UploadWriteFuture = std::shared_future<Status>;
 
 // 一个上传任务：负责本地缓存写入和一次提交。
-// open_writer()/write_from()/abort()/state() 同步；commit()/write_from() 的耗时工作交给管理器线程池。
+// open_writer()/write_from()/abort()/state() 同步；commit()/write_from()
+// 的耗时工作交给管理器线程池。
 class IUploadTask {
 public:
   virtual ~IUploadTask() = default;
@@ -112,13 +113,16 @@ struct UploadTransactionOptions {
   std::chrono::milliseconds idle_ttl{600000};
   // 终态任务保留多久后 remove。
   std::chrono::milliseconds terminal_ttl{600000};
+  // 实体文件的散列存储根（存储根相对路径）。最终 key 形如
+  // <entity_hash_dir>/<id[0:2]>/<id[2:4]>/<id>.<ext>。
+  std::string entity_hash_dir = "/data";
 };
 
 // 创建基于本地缓存 + 内部线程池的上传任务管理器。
 // registry/repository/detector 由调用方保证生命周期；repository 的线程/连接归属也由调用方保证。
-Result<std::unique_ptr<IUploadTransaction>> make_file_upload_transaction(
-    StorageRegistry& registry, IEntityRepository& repository,
-    std::shared_ptr<mime::IMimeDetector> detector,
-    UploadTransactionOptions options);
+Result<std::unique_ptr<IUploadTransaction>>
+make_file_upload_transaction(StorageRegistry& registry, IEntityRepository& repository,
+                             std::shared_ptr<mime::IMimeDetector> detector,
+                             UploadTransactionOptions options);
 
 } // namespace sb::upload

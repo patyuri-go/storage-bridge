@@ -75,18 +75,23 @@ private:
   std::string key_;
 };
 
-class FakeUploadSource final : public storage::IStorageSource,
-                               public storage::IUploadable {
+class FakeUploadSource final : public storage::IStorageSource, public storage::IUploadable {
 public:
   FakeUploadSource(storage::StorageSpec spec, std::shared_ptr<FakeUploadStore> store)
       : spec_(std::move(spec)), store_(std::move(store)) {}
 
-  std::string id() const override { return spec_.storage_id; }
-  std::string type() const override { return spec_.type; }
-  std::string name() const override { return spec_.name; }
+  std::string id() const override {
+    return spec_.storage_id;
+  }
+  std::string type() const override {
+    return spec_.type;
+  }
+  std::string name() const override {
+    return spec_.name;
+  }
 
-  Result<std::unique_ptr<io::IByteWriter>> open_write(
-      const std::string& key, const storage::UploadOptions& options) override {
+  Result<std::unique_ptr<io::IByteWriter>>
+  open_write(const std::string& key, const storage::UploadOptions& options) override {
     {
       std::lock_guard<std::mutex> lock(store_->mu);
       ++store_->open_calls;
@@ -97,12 +102,11 @@ public:
         return err(ErrorCode::Conflict, "目标已存在", "", key);
       }
     }
-    return std::unique_ptr<io::IByteWriter>(
-        new FakeUploadWriter(store_, key));
+    return std::unique_ptr<io::IByteWriter>(new FakeUploadWriter(store_, key));
   }
 
   Status move(const std::string& from, const std::string& to,
-              bool overwrite) override {
+              const storage::MoveOptions& options) override {
     std::lock_guard<std::mutex> lock(store_->mu);
     ++store_->move_calls;
     if (store_->fail_move) {
@@ -112,7 +116,7 @@ public:
     if (it == store_->objects.end()) {
       return err(ErrorCode::NotFound, "源对象不存在", "", from);
     }
-    if (!overwrite && store_->objects.count(to) > 0) {
+    if (!options.overwrite && store_->objects.count(to) > 0) {
       return err(ErrorCode::Conflict, "目标对象已存在", "", to);
     }
     store_->objects[to] = it->second;
@@ -134,13 +138,11 @@ private:
 
 class FakeUploadFactory final : public storage::ISourceFactory {
 public:
-  explicit FakeUploadFactory(std::shared_ptr<FakeUploadStore> store)
-      : store_(std::move(store)) {}
+  explicit FakeUploadFactory(std::shared_ptr<FakeUploadStore> store) : store_(std::move(store)) {}
 
   Status validate(const storage::StorageSpec& spec) override {
     if (spec.type != "upload-fake") {
-      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type,
-                 spec.storage_id);
+      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type, spec.storage_id);
     }
     return {};
   }
@@ -148,8 +150,7 @@ public:
   Result<std::shared_ptr<storage::IStorageSource>>
   create(const storage::StorageSpec& spec) override {
     if (spec.type != "upload-fake") {
-      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type,
-                 spec.storage_id);
+      return err(ErrorCode::NotSupported, "不支持的存储类型", spec.type, spec.storage_id);
     }
     return std::static_pointer_cast<storage::IStorageSource>(
         std::make_shared<FakeUploadSource>(spec, store_));

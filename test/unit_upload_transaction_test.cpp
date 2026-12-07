@@ -39,20 +39,17 @@ constexpr const char* kNewId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 
 // 一个最小的合法 PNG（1x1），libmagic 能识别为 image/png。
 constexpr std::array<std::uint8_t, 68> kPng = {
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
-    0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
-    0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8, 0x00, 0x00, 0x00, 0x00,
-    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+    0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0xda, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
-constexpr const char* kPngSha =
-    "2aa4fa20701cdd6d8d56046069001186b5267e3ee7d0ef618ad2f4a683723e11";
+constexpr const char* kPngSha = "2aa4fa20701cdd6d8d56046069001186b5267e3ee7d0ef618ad2f4a683723e11";
 
 class FakeUploadWriter final : public io::IByteWriter {
 public:
-  FakeUploadWriter(std::map<std::string, std::string>* objects, std::string key,
-                   bool fail_finish)
+  FakeUploadWriter(std::map<std::string, std::string>* objects, std::string key, bool fail_finish)
       : objects_(objects), key_(std::move(key)), fail_finish_(fail_finish) {}
 
   Result<std::size_t> write(const void* buf, std::size_t len) override {
@@ -76,15 +73,20 @@ private:
   bool fail_finish_ = false;
 };
 
-class FakeSource final : public storage::IStorageSource,
-                         public storage::IUploadable {
+class FakeSource final : public storage::IStorageSource, public storage::IUploadable {
 public:
-  std::string id() const override { return kStorageId; }
-  std::string type() const override { return "fake"; }
-  std::string name() const override { return "fake"; }
+  std::string id() const override {
+    return kStorageId;
+  }
+  std::string type() const override {
+    return "fake";
+  }
+  std::string name() const override {
+    return "fake";
+  }
 
-  Result<std::unique_ptr<io::IByteWriter>> open_write(
-      const std::string& key, const storage::UploadOptions& options) override {
+  Result<std::unique_ptr<io::IByteWriter>>
+  open_write(const std::string& key, const storage::UploadOptions& options) override {
     ++open_calls;
     if (fail_open) {
       return err(ErrorCode::Network, "模拟上传打开失败");
@@ -92,12 +94,11 @@ public:
     if (!options.overwrite && objects.count(key) > 0) {
       return err(ErrorCode::Conflict, "目标已存在");
     }
-    return std::unique_ptr<io::IByteWriter>(
-        new FakeUploadWriter(&objects, key, fail_finish));
+    return std::unique_ptr<io::IByteWriter>(new FakeUploadWriter(&objects, key, fail_finish));
   }
 
   Status move(const std::string& from, const std::string& to,
-              bool overwrite) override {
+              const storage::MoveOptions& options) override {
     ++move_calls;
     if (fail_move) {
       return err(ErrorCode::Storage, "模拟 MOVE 失败");
@@ -106,7 +107,7 @@ public:
     if (it == objects.end()) {
       return err(ErrorCode::NotFound, "源对象不存在", "", from);
     }
-    if (!overwrite && objects.count(to) > 0) {
+    if (!options.overwrite && objects.count(to) > 0) {
       return err(ErrorCode::Conflict, "目标对象已存在", "", to);
     }
     objects[to] = it->second;
@@ -131,13 +132,13 @@ public:
 
 class FakeFactory final : public storage::ISourceFactory {
 public:
-  explicit FakeFactory(std::shared_ptr<FakeSource> source)
-      : source_(std::move(source)) {}
+  explicit FakeFactory(std::shared_ptr<FakeSource> source) : source_(std::move(source)) {}
 
-  Status validate(const storage::StorageSpec&) override { return {}; }
+  Status validate(const storage::StorageSpec&) override {
+    return {};
+  }
 
-  Result<std::shared_ptr<storage::IStorageSource>>
-  create(const storage::StorageSpec&) override {
+  Result<std::shared_ptr<storage::IStorageSource>> create(const storage::StorageSpec&) override {
     return std::static_pointer_cast<storage::IStorageSource>(source_);
   }
 
@@ -148,25 +149,22 @@ private:
 // commit 在管理器线程池里执行，所以仓库必须自己线程安全。
 class FakeRepository final : public IEntityRepository {
 public:
-  Result<std::optional<std::string>>
-  find_location_by_sha(const std::string& storage_id,
-                       const std::string& sha256) override {
+  Result<std::optional<std::string>> find_location_by_sha(const std::string& storage_id,
+                                                          const std::string& sha256) override {
     std::lock_guard<std::mutex> lock(mu);
     const auto entity = entities.find(sha256);
     if (entity == entities.end()) {
       return std::optional<std::string>{};
     }
     for (const auto& [location, entity_id] : locations) {
-      if (location.first == storage_id &&
-          entity_id == entity->second.entity_id) {
+      if (location.first == storage_id && entity_id == entity->second.entity_id) {
         return std::optional<std::string>(entity_id);
       }
     }
     return std::optional<std::string>{};
   }
 
-  Result<std::optional<EntityRef>>
-  find_entity_by_sha(const std::string& sha256) override {
+  Result<std::optional<EntityRef>> find_entity_by_sha(const std::string& sha256) override {
     std::lock_guard<std::mutex> lock(mu);
     const auto it = entities.find(sha256);
     if (it == entities.end()) {
@@ -175,8 +173,7 @@ public:
     return std::optional<EntityRef>(it->second);
   }
 
-  Status with_transaction(
-      const std::function<Status(IEntityRepository&)>& body) override {
+  Status with_transaction(const std::function<Status(IEntityRepository&)>& body) override {
     {
       std::lock_guard<std::mutex> lock(mu);
       ++transaction_calls;
@@ -187,8 +184,7 @@ public:
     return body(*this);
   }
 
-  Result<EntityRef> find_or_create_entity(const std::string& sha256,
-                                          std::uint64_t size,
+  Result<EntityRef> find_or_create_entity(const std::string& sha256, std::uint64_t size,
                                           const std::string& mime_type) override {
     std::lock_guard<std::mutex> lock(mu);
     if (fail_create) {
@@ -203,8 +199,7 @@ public:
     return ref;
   }
 
-  Status upsert_location(const std::string& entity_id,
-                         const std::string& storage_id,
+  Status upsert_location(const std::string& entity_id, const std::string& storage_id,
                          const std::string& key) override {
     std::lock_guard<std::mutex> lock(mu);
     if (fail_upsert) {
@@ -219,8 +214,7 @@ public:
     return locations.count({storage_id, key}) > 0;
   }
 
-  std::string location_entity(const std::string& storage_id,
-                              const std::string& key) {
+  std::string location_entity(const std::string& storage_id, const std::string& key) {
     std::lock_guard<std::mutex> lock(mu);
     return locations.at({storage_id, key});
   }
@@ -287,9 +281,9 @@ protected:
   void SetUp() override {
     static std::atomic<unsigned> sequence{0};
     std::error_code ec;
-    dir_ = fs::temp_directory_path(ec) /
-           ("sb_upload_transaction_test_" + std::to_string(::getpid()) + "_" +
-            std::to_string(sequence.fetch_add(1)));
+    dir_ =
+        fs::temp_directory_path(ec) / ("sb_upload_transaction_test_" + std::to_string(::getpid()) +
+                                       "_" + std::to_string(sequence.fetch_add(1)));
     fs::remove_all(dir_, ec);
     fs::create_directories(dir_, ec);
     ASSERT_FALSE(ec) << ec.message();
@@ -300,8 +294,7 @@ protected:
 
     source_ = std::make_shared<FakeSource>();
     repository_ = std::make_unique<FakeRepository>();
-    registry_ = std::make_unique<StorageRegistry>(
-        std::make_shared<FakeFactory>(source_));
+    registry_ = std::make_unique<StorageRegistry>(std::make_shared<FakeFactory>(source_));
 
     storage::StorageSpec spec;
     spec.storage_id = kStorageId;
@@ -326,13 +319,15 @@ protected:
   }
 
   void make_manager(UploadTransactionOptions opts) {
-    auto created = make_file_upload_transaction(*registry_, *repository_,
-                                               detector_, std::move(opts));
+    auto created =
+        make_file_upload_transaction(*registry_, *repository_, detector_, std::move(opts));
     ASSERT_TRUE(created.ok()) << created.error().message;
     manager_ = std::move(*created);
   }
 
-  void make_manager() { make_manager(options()); }
+  void make_manager() {
+    make_manager(options());
+  }
 
   std::shared_ptr<IUploadTask> make_task() {
     auto id = manager_->create({kStorageId});
@@ -348,8 +343,7 @@ protected:
     return *task;
   }
 
-  Status write_task(const std::shared_ptr<IUploadTask>& task,
-                    const std::string& data) {
+  Status write_task(const std::shared_ptr<IUploadTask>& task, const std::string& data) {
     auto opened = task->open_writer();
     if (!opened.ok()) {
       return opened.error();
@@ -397,18 +391,15 @@ protected:
 TEST_F(UnitUploadTransactionTest, CreateValidatesAndStoresTask) {
   make_manager();
 
-  expect_error(manager_->create({"not-a-uuid"}), ErrorCode::InvalidArgument,
-               "storage_id");
-  expect_error(manager_->create({"99999999-9999-9999-9999-999999999999"}),
-               ErrorCode::NotFound);
+  expect_error(manager_->create({"not-a-uuid"}), ErrorCode::InvalidArgument, "storage_id");
+  expect_error(manager_->create({"99999999-9999-9999-9999-999999999999"}), ErrorCode::NotFound);
   expect_error(manager_->get("missing"), ErrorCode::NotFound, "不存在");
 
   auto id = manager_->create({kStorageId});
   ASSERT_TRUE(id.ok()) << id.error().message;
   EXPECT_EQ(id->size(), 32u);
-  EXPECT_TRUE(std::all_of(id->begin(), id->end(), [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  }));
+  EXPECT_TRUE(std::all_of(id->begin(), id->end(),
+                          [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
 
   auto task = manager_->get(*id);
   ASSERT_TRUE(task.ok()) << task.error().message;
@@ -439,7 +430,7 @@ TEST_F(UnitUploadTransactionTest, UploadsAndRecordsLocation) {
   EXPECT_EQ(result->size, kPng.size());
   EXPECT_EQ(task->state(), UploadTaskState::Committed);
 
-  const std::string final_key = cat("/", result->entity_id, ".png");
+  const std::string final_key = cat("/data/bb/bb/", result->entity_id, ".png");
   ASSERT_EQ(source_->objects.count(final_key), 1u);
   EXPECT_EQ(source_->objects.at(final_key), png_bytes());
   EXPECT_EQ(source_->objects.size(), 1u);
@@ -699,8 +690,7 @@ TEST_F(UnitUploadTransactionTest, StreamWriteStoresContentAndCommits) {
   EXPECT_EQ(result->action, UploadAction::Uploaded);
   EXPECT_EQ(result->sha256, kPngSha);
   EXPECT_EQ(result->size, kPng.size());
-  EXPECT_EQ(source_->objects.at(cat("/", result->entity_id, ".png")),
-            png_bytes());
+  EXPECT_EQ(source_->objects.at(cat("/data/bb/bb/", result->entity_id, ".png")), png_bytes());
 }
 
 TEST_F(UnitUploadTransactionTest, StreamWriteEmptyBodyIsRejected) {
@@ -709,8 +699,7 @@ TEST_F(UnitUploadTransactionTest, StreamWriteEmptyBodyIsRejected) {
   ASSERT_NE(task, nullptr);
 
   auto reader = std::make_shared<FakeReader>("");
-  expect_error(stream_write(task, reader), ErrorCode::InvalidArgument,
-               "上传内容为空");
+  expect_error(stream_write(task, reader), ErrorCode::InvalidArgument, "上传内容为空");
   EXPECT_EQ(task->state(), UploadTaskState::Aborted);
 }
 
@@ -722,8 +711,7 @@ TEST_F(UnitUploadTransactionTest, StreamWriteOverLimitReturnsTooLarge) {
   ASSERT_NE(task, nullptr);
 
   auto reader = std::make_shared<FakeReader>(png_bytes());
-  expect_error(stream_write(task, reader), ErrorCode::TooLarge,
-               "超过缓存文件大小上限");
+  expect_error(stream_write(task, reader), ErrorCode::TooLarge, "超过缓存文件大小上限");
   EXPECT_EQ(task->state(), UploadTaskState::Aborted);
 }
 
@@ -752,8 +740,8 @@ TEST_F(UnitUploadTransactionTest, SecondStreamWriteConflicts) {
   ASSERT_NE(task, nullptr);
   ASSERT_TRUE(stream_write(task, std::make_shared<FakeReader>(png_bytes())).ok());
 
-  expect_error(task->write_from(std::make_shared<FakeReader>(png_bytes())),
-               ErrorCode::Conflict, "流方式写入");
+  expect_error(task->write_from(std::make_shared<FakeReader>(png_bytes())), ErrorCode::Conflict,
+               "流方式写入");
 }
 
 TEST_F(UnitUploadTransactionTest, AbortWakesBlockedStreamWrite) {
@@ -784,6 +772,35 @@ TEST_F(UnitUploadTransactionTest, ShutdownAbortsBlockedStreamWrite) {
   manager_->shutdown();
   expect_error((*future).get(), ErrorCode::Conflict);
   EXPECT_TRUE(reader->aborted());
+}
+
+TEST_F(UnitUploadTransactionTest, RejectsInvalidEntityHashDir) {
+  const std::vector<std::string> invalid = {"",           "/",        "data",  "/data/",
+                                            "/data/../x", "/data//x", "//data"};
+  for (const auto& dir : invalid) {
+    auto opts = options();
+    opts.entity_hash_dir = dir;
+    auto created =
+        make_file_upload_transaction(*registry_, *repository_, detector_, std::move(opts));
+    SCOPED_TRACE(dir);
+    expect_error(created, ErrorCode::InvalidArgument, "entity_hash_dir");
+  }
+}
+
+TEST_F(UnitUploadTransactionTest, CustomEntityHashDirIsUsed) {
+  auto opts = options();
+  opts.entity_hash_dir = "/files";
+  make_manager(opts);
+
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
+
+  auto result = commit_task(task);
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  const std::string final_key = cat("/files/bb/bb/", result->entity_id, ".png");
+  ASSERT_EQ(source_->objects.count(final_key), 1u);
+  EXPECT_TRUE(repository_->has_location(kStorageId, final_key));
 }
 
 } // namespace

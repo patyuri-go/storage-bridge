@@ -56,6 +56,17 @@ bool is_uuid(const std::string& s) {
   return true;
 }
 
+// 实体文件的物理 key：<root>/<id[0:2]>/<id[2:4]>/<lowercase(id)>.<ext>。
+std::string entity_key(const std::string& root, const std::string& entity_id,
+                       const std::string& extension) {
+  std::string id = entity_id;
+  std::transform(id.begin(), id.end(), id.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const std::string first = id.substr(0, 2);
+  const std::string second = id.substr(2, 2);
+  return cat(root, "/", first, "/", second, "/", id, ".", extension);
+}
+
 std::string random_hex(std::size_t bytes) {
   static std::mutex mu;
   static std::mt19937_64 rng(std::random_device{}());
@@ -145,11 +156,11 @@ struct TaskState {
             std::shared_ptr<mime::IMimeDetector> detector,
             std::shared_ptr<storage::IUploadable> upload, std::string storage,
             IEntityRepository& repo, std::weak_ptr<ThreadPool> commit_pool,
-            std::weak_ptr<ThreadPool> write_pool)
+            std::weak_ptr<ThreadPool> write_pool, std::string entity_hash_dir)
       : cache(std::move(cache_file)), mime_detector(std::move(detector)),
-        uploadable(std::move(upload)), storage_id(std::move(storage)),
-        repository(&repo), thread_pool(std::move(commit_pool)),
-        write_thread_pool(std::move(write_pool)) {}
+        uploadable(std::move(upload)), storage_id(std::move(storage)), repository(&repo),
+        thread_pool(std::move(commit_pool)), write_thread_pool(std::move(write_pool)),
+        entity_hash_dir(std::move(entity_hash_dir)) {}
 
   std::mutex mu;
   std::shared_ptr<io::ICacheFile> cache;
@@ -161,6 +172,7 @@ struct TaskState {
   IEntityRepository* repository = nullptr;
   std::weak_ptr<ThreadPool> thread_pool;
   std::weak_ptr<ThreadPool> write_thread_pool;
+  std::string entity_hash_dir;
 
   Sha256 hasher;
   std::uint64_t size = 0;
@@ -185,7 +197,9 @@ struct TaskState {
 
   Clock::time_point last_active = Clock::now();
 
-  void touch() { last_active = Clock::now(); }
+  void touch() {
+    last_active = Clock::now();
+  }
 };
 
 class TaskWriter final : public io::IByteWriter {
@@ -378,8 +392,7 @@ void remove_quietly(const std::shared_ptr<storage::IUploadable>& uploadable,
 }
 
 // 真正在池线程里跑的部分：缓存 -> 临时对象 -> DB 事务 -> MOVE/location。
-void run_commit(std::shared_ptr<TaskState> state, std::string mime_type,
-                std::string extension) {
+void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::string extension) {
   std::string sha256;
   std::uint64_t size = 0;
   {
@@ -511,8 +524,8 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type,
     }
 
     entity_id = entity->entity_id;
-    final_key = cat("/", entity_id, ".", extension);
-    Status moved_status = uploadable->move(temp_key, final_key, true);
+    final_key = entity_key(state->entity_hash_dir, entity_id, extension);
+    Status moved_status = uploadable->move(temp_key, final_key, storage::MoveOptions{true, true});
     if (!moved_status) {
       return moved_status;
     }
@@ -552,7 +565,9 @@ class FileUploadTask final : public IUploadTask {
 public:
   FileUploadTask(std::shared_ptr<TaskState> state) : state_(std::move(state)) {}
 
-  ~FileUploadTask() override { (void)abort(); }
+  ~FileUploadTask() override {
+    (void)abort();
+  }
 
   Result<std::weak_ptr<io::IByteWriter>> open_writer() override {
     std::lock_guard<std::mutex> lock(state_->mu);
@@ -642,8 +657,7 @@ public:
       return err(ErrorCode::Conflict, "写流尚未完成");
     }
     if (!is_allowed_image_mime(state_->mime_info->mimeType)) {
-      return err(ErrorCode::NotSupported, "只接受图片上传",
-                 state_->mime_info->mimeType);
+      return err(ErrorCode::NotSupported, "只接受图片上传", state_->mime_info->mimeType);
     }
     auto extension = extension_for_mime(state_->mime_info->mimeType);
     if (!extension) {
@@ -660,8 +674,7 @@ public:
       state_->cache.reset();
       state_->cache_writer.reset();
       state_->future = state_->promise.get_future().share();
-      state_->promise.set_value(
-          Result<UploadResult>(err(ErrorCode::Internal, "上传线程池已停止")));
+      state_->promise.set_value(Result<UploadResult>(err(ErrorCode::Internal, "上传线程池已停止")));
       return state_->future;
     }
 
@@ -675,8 +688,8 @@ public:
     const std::string ext = *extension;
     lock.unlock();
 
-    const bool queued = pool->submit(
-        [state, mime_type, ext] { run_commit(state, mime_type, ext); });
+    const bool queued =
+        pool->submit([state, mime_type, ext] { run_commit(state, mime_type, ext); });
     if (!queued) {
       std::lock_guard<std::mutex> relock(state_->mu);
       if (!state_->terminal) {
@@ -763,18 +776,18 @@ public:
                         std::shared_ptr<mime::IMimeDetector> detector,
                         UploadTransactionOptions options)
       : pool_(std::make_shared<ThreadPool>(options.threads)),
-        write_pool_(std::make_shared<ThreadPool>(options.write_threads)),
-        registry_(registry), repository_(repository),
-        detector_(std::move(detector)), options_(std::move(options)) {
+        write_pool_(std::make_shared<ThreadPool>(options.write_threads)), registry_(registry),
+        repository_(repository), detector_(std::move(detector)), options_(std::move(options)) {
     sweeper_ = std::thread([this] { sweep_loop(); });
   }
 
-  ~FileUploadTransaction() override { shutdown(); }
+  ~FileUploadTransaction() override {
+    shutdown();
+  }
 
   Result<std::string> create(const UploadRequest& request) override {
     if (!is_uuid(request.storage_id)) {
-      return err(ErrorCode::InvalidArgument, "storage_id 不是合法 UUID", "",
-                 request.storage_id);
+      return err(ErrorCode::InvalidArgument, "storage_id 不是合法 UUID", "", request.storage_id);
     }
 
     auto source = registry_.get(request.storage_id);
@@ -783,8 +796,7 @@ public:
     }
     auto uploadable = std::dynamic_pointer_cast<storage::IUploadable>(*source);
     if (!uploadable) {
-      return err(ErrorCode::NotSupported, "该存储库不支持上传", "",
-                 request.storage_id);
+      return err(ErrorCode::NotSupported, "该存储库不支持上传", "", request.storage_id);
     }
 
     auto created = io::FileCache::create(options_.cache_dir, options_.max_bytes);
@@ -793,10 +805,9 @@ public:
     }
     auto cache = std::shared_ptr<io::ICacheFile>(std::move(*created));
 
-    auto state = std::make_shared<TaskState>(std::move(cache), detector_,
-                                             std::move(uploadable),
-                                             request.storage_id, repository_, pool_,
-                                             write_pool_);
+    auto state = std::make_shared<TaskState>(std::move(cache), detector_, std::move(uploadable),
+                                             request.storage_id, repository_, pool_, write_pool_,
+                                             options_.entity_hash_dir);
 
     std::string task_id;
     {
@@ -905,18 +916,36 @@ private:
 
 } // namespace
 
-Result<std::unique_ptr<IUploadTransaction>> make_file_upload_transaction(
-    StorageRegistry& registry, IEntityRepository& repository,
-    std::shared_ptr<mime::IMimeDetector> detector, UploadTransactionOptions options) {
+Result<std::unique_ptr<IUploadTransaction>>
+make_file_upload_transaction(StorageRegistry& registry, IEntityRepository& repository,
+                             std::shared_ptr<mime::IMimeDetector> detector,
+                             UploadTransactionOptions options) {
   if (options.cache_dir.empty()) {
     return err(ErrorCode::InvalidArgument, "缓存目录不能为空");
   }
   if (!detector) {
     return err(ErrorCode::InvalidArgument, "缺少 MIME 探测器");
   }
+  const std::string& root = options.entity_hash_dir;
+  bool root_ok = root.size() > 1 && root.front() == '/' && root.back() != '/';
+  if (root_ok) {
+    std::size_t i = 1;
+    while (i < root.size() && root_ok) {
+      const std::size_t slash = root.find('/', i);
+      const std::size_t end = (slash == std::string::npos) ? root.size() : slash;
+      const std::string seg = root.substr(i, end - i);
+      if (seg.empty() || seg == "." || seg == "..") {
+        root_ok = false;
+      }
+      i = end + 1;
+    }
+  }
+  if (!root_ok) {
+    return err(ErrorCode::InvalidArgument,
+               "entity_hash_dir 必须是以 / 开头、不以 / 结尾且不含 . / .. 的相对路径", "", root);
+  }
   return std::unique_ptr<IUploadTransaction>(
-      new FileUploadTransaction(registry, repository, std::move(detector),
-                                std::move(options)));
+      new FileUploadTransaction(registry, repository, std::move(detector), std::move(options)));
 }
 
 } // namespace sb::upload

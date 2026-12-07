@@ -20,7 +20,8 @@ class WebDavSource final : public storage::IStorageSource,
                            public storage::IReadable,
                            public storage::IStreamable,
                            public storage::IRedirectable,
-                           public storage::ILocatable {
+                           public storage::ILocatable,
+                           public storage::IUploadable {
 public:
   WebDavSource(storage::StorageSpec spec, Config config,
                std::shared_ptr<webdav::IWebDavClient> client);
@@ -29,8 +30,7 @@ public:
   std::string type() const override;
   std::string name() const override;
 
-  Status list(const std::string& key,
-              const std::function<Status(const ObjectRef&)>& cb) override;
+  Status list(const std::string& key, const std::function<Status(const ObjectRef&)>& cb) override;
   Result<ObjectRef> stat(const std::string& key) override;
   Result<std::unique_ptr<storage::IObjectReader>> open(const std::string& key) override;
   Result<std::unique_ptr<storage::IObjectStream>> open_stream(const std::string& key,
@@ -38,16 +38,24 @@ public:
 
   bool redirect_enabled() const override;
   Result<storage::RedirectTarget> redirect_target(const std::string& key,
-                                                   std::size_t probe_bytes) override;
+                                                  std::size_t probe_bytes) override;
 
   std::string display_path(const std::string& key) const override;
   std::string uri(const std::string& key) const override;
+
+  Result<std::unique_ptr<io::IByteWriter>>
+  open_write(const std::string& key, const storage::UploadOptions& options) override;
+  Status move(const std::string& from, const std::string& to,
+              const storage::MoveOptions& options) override;
+  Status remove(const std::string& key) override;
 
 private:
   Result<std::string> normalize_key(const std::string& key) const;
   std::string path_for(const std::string& key) const;
   std::string url_for(const std::string& key) const;
   Result<webdav::Url> webdav_base(const std::string& key) const;
+  Status ensure_parents(const std::string& normalized_key, bool create_parents);
+  Status ensure_collection(const std::string& collection_path);
 
   storage::StorageSpec spec_;
   Config config_;

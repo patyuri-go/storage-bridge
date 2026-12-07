@@ -18,15 +18,13 @@ constexpr const char* kStorageId = "33333333-3333-3333-3333-333333333333";
 
 // 最小合法 PNG（1x1），libmagic 识别为 image/png。
 constexpr std::array<std::uint8_t, 68> kPng = {
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
-    0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
-    0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8, 0x00, 0x00, 0x00, 0x00,
-    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+    0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0xda, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
-constexpr const char* kPngSha =
-    "2aa4fa20701cdd6d8d56046069001186b5267e3ee7d0ef618ad2f4a683723e11";
+constexpr const char* kPngSha = "2aa4fa20701cdd6d8d56046069001186b5267e3ee7d0ef618ad2f4a683723e11";
 
 class IntegrationUploadTest : public IntegrationTest {
 protected:
@@ -43,14 +41,12 @@ protected:
   }
 
   HttpResponse upload(const std::string& task_id, const std::string& body) {
-    return http_request(runtime().port(), "PUT",
-                        "/api/uploads/" + task_id + "/content", body,
+    return http_request(runtime().port(), "PUT", "/api/uploads/" + task_id + "/content", body,
                         {"Content-Type: application/octet-stream"});
   }
 
   HttpResponse commit(const std::string& task_id) {
-    return http_request(runtime().port(), "POST",
-                        "/api/uploads/" + task_id + "/commit");
+    return http_request(runtime().port(), "POST", "/api/uploads/" + task_id + "/commit");
   }
 
   static std::string png() {
@@ -80,8 +76,7 @@ TEST_F(IntegrationUploadTest, CreateRejectsInvalidStorageId) {
 
 TEST_F(IntegrationUploadTest, CreateRejectsUnknownStorage) {
   const HttpResponse response = http_request(
-      runtime().port(), "POST",
-      "/api/storages/99999999-9999-9999-9999-999999999999/uploads");
+      runtime().port(), "POST", "/api/storages/99999999-9999-9999-9999-999999999999/uploads");
   EXPECT_EQ(response.status, 404) << response.body;
   EXPECT_EQ(parse_json(response.body)["error"]["code"].asString(), "not_found");
 }
@@ -99,7 +94,8 @@ TEST_F(IntegrationUploadTest, UploadAndCommitStoresEntity) {
 
   const std::string entity_id = body["entity_id"].asString();
   ASSERT_FALSE(entity_id.empty());
-  const std::string final_key = "/" + entity_id + ".png";
+  const std::string final_key =
+      "/data/" + entity_id.substr(0, 2) + "/" + entity_id.substr(2, 2) + "/" + entity_id + ".png";
   ASSERT_TRUE(runtime().upload_store().has(final_key));
   EXPECT_EQ(runtime().upload_store().get(final_key), png());
   EXPECT_TRUE(runtime().repository().has_location(kStorageId, final_key));
@@ -118,8 +114,7 @@ TEST_F(IntegrationUploadTest, SecondUploadOfSameContentIsReused) {
 
   const auto body = parse_json(second_commit.body);
   EXPECT_EQ(body["action"].asString(), "reused");
-  EXPECT_EQ(body["entity_id"].asString(),
-            parse_json(first_commit.body)["entity_id"].asString());
+  EXPECT_EQ(body["entity_id"].asString(), parse_json(first_commit.body)["entity_id"].asString());
 }
 
 TEST_F(IntegrationUploadTest, SecondUploadRequestReturnsConflict) {

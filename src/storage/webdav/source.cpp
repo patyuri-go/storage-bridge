@@ -39,8 +39,7 @@ std::string without_trailing_slash(const std::string& path) {
 
 // PROPFIND 返回的 href 是百分号编码，请求 path 是原始字符，先解码再比。
 bool same_path(const std::string& lhs, const std::string& rhs) {
-  return percentDecode(without_trailing_slash(lhs)) ==
-         percentDecode(without_trailing_slash(rhs));
+  return percentDecode(without_trailing_slash(lhs)) == percentDecode(without_trailing_slash(rhs));
 }
 
 std::string join_key(const std::string& parent, const std::string& name) {
@@ -73,8 +72,8 @@ std::optional<std::int64_t> parse_size(const std::string& text) {
 
 // 200 看 Content-Length；206 的 Content-Length 只是分片长度，必须看
 // Content-Range 的 total。取不到时返回 nullopt，调用方回退 stat()。
-std::optional<std::int64_t> response_size(
-    int status, const std::map<std::string, std::string>& headers) {
+std::optional<std::int64_t> response_size(int status,
+                                          const std::map<std::string, std::string>& headers) {
   if (status == 200) {
     return parse_size(header_value(headers, "content-length"));
   }
@@ -94,11 +93,9 @@ webdav::ClientOptions webdav_options(const Options& opts);
 // 顺序流：包装 webdav::Stream，处理服务器忽略 Range 时的前导丢弃。
 class WebDavStream final : public storage::ISizedStream {
 public:
-  WebDavStream(webdav::Stream stream, std::int64_t skip,
-               std::optional<std::int64_t> total_size, std::string context)
-      : stream_(std::move(stream)),
-        skip_(skip),
-        total_size_(total_size),
+  WebDavStream(webdav::Stream stream, std::int64_t skip, std::optional<std::int64_t> total_size,
+               std::string context)
+      : stream_(std::move(stream)), skip_(skip), total_size_(total_size),
         context_(std::move(context)) {}
 
   ~WebDavStream() override {
@@ -187,11 +184,8 @@ class WebDavReader final : public storage::IObjectReader {
 public:
   WebDavReader(webdav::Url base, std::string path, Options opts,
                std::shared_ptr<webdav::IWebDavClient> client, std::string context)
-      : base_(std::move(base)),
-        path_(std::move(path)),
-        opts_(std::move(opts)),
-        client_(std::move(client)),
-        context_(std::move(context)) {}
+      : base_(std::move(base)), path_(std::move(path)), opts_(std::move(opts)),
+        client_(std::move(client)), context_(std::move(context)) {}
 
   ~WebDavReader() override {
     stream_.reset();
@@ -288,6 +282,75 @@ webdav::ClientOptions client_options(const Options& opts) {
 webdav::ClientOptions webdav_options(const Options& opts) {
   return client_options(opts);
 }
+
+// 把请求体的 key 拆成父目录（不含结尾斜杠），根目录返回 "/"。
+std::string parent_path(const std::string& path) {
+  std::string s = path;
+  while (s.size() > 1 && s.back() == '/') {
+    s.pop_back();
+  }
+  const std::size_t slash = s.find_last_of('/');
+  if (slash == std::string::npos || slash == 0) {
+    return "/";
+  }
+  return s.substr(0, slash);
+}
+
+// 包装传输层的流式 PUT：向外暴露 io::IByteWriter。
+class WebDavWriter final : public io::IByteWriter {
+public:
+  WebDavWriter(webdav::Upload upload, std::uint64_t size, std::string context)
+      : upload_(std::move(upload)), size_(size), context_(std::move(context)) {}
+
+  ~WebDavWriter() override {
+    if (!finished_) {
+      upload_.abort();
+    }
+  }
+
+  Result<std::size_t> write(const void* buf, std::size_t len) override {
+    if (finished_) {
+      return err(ErrorCode::InvalidArgument, "writer 已结束", "", context_);
+    }
+    if (len == 0) {
+      return std::size_t{0};
+    }
+    const long long n = upload_.write(static_cast<const char*>(buf), len);
+    if (n < 0) {
+      return err(ErrorCode::Io, "上传写入失败", "传输已中止", context_);
+    }
+    written_ += static_cast<std::uint64_t>(n);
+    return static_cast<std::size_t>(n);
+  }
+
+  Status finish() override {
+    if (finished_) {
+      return finish_result_;
+    }
+    finished_ = true;
+    const int status = upload_.finish();
+    if (status == 0) {
+      finish_result_ = err(ErrorCode::Network, "上传失败（无法连接或不完整响应）", "", context_);
+    } else if (status == 412) {
+      finish_result_ = err(ErrorCode::Conflict, "目标已存在", "HTTP 412", context_);
+    } else if (status != 200 && status != 201 && status != 204) {
+      finish_result_ =
+          err(ErrorCode::Storage, "上传失败", cat("HTTP ", std::to_string(status)), context_);
+    } else if (written_ != size_) {
+      finish_result_ = err(ErrorCode::Io, "写入字节数与声明不一致",
+                           cat(std::to_string(written_), " != ", std::to_string(size_)), context_);
+    }
+    return finish_result_;
+  }
+
+private:
+  webdav::Upload upload_;
+  std::uint64_t size_;
+  std::string context_;
+  std::uint64_t written_ = 0;
+  bool finished_ = false;
+  Status finish_result_;
+};
 
 } // namespace
 
@@ -488,12 +551,12 @@ Result<std::unique_ptr<storage::IObjectReader>> WebDavSource::open(const std::st
     return base.error();
   }
 
-  return std::unique_ptr<storage::IObjectReader>(new WebDavReader(
-      *base, base->path, opts_, client_, redact_uri(url_for(*normalized))));
+  return std::unique_ptr<storage::IObjectReader>(
+      new WebDavReader(*base, base->path, opts_, client_, redact_uri(url_for(*normalized))));
 }
 
-Result<std::unique_ptr<storage::IObjectStream>> WebDavSource::open_stream(
-    const std::string& key, std::int64_t offset) {
+Result<std::unique_ptr<storage::IObjectStream>> WebDavSource::open_stream(const std::string& key,
+                                                                          std::int64_t offset) {
   auto normalized = normalize_key(key);
   if (!normalized) {
     return normalized.error();
@@ -549,8 +612,7 @@ Result<storage::RedirectTarget> WebDavSource::redirect_target(const std::string&
     return base.error();
   }
 
-  const std::vector<std::string> extra = {
-      cat("Range: bytes=0-", std::to_string(probe_bytes - 1))};
+  const std::vector<std::string> extra = {cat("Range: bytes=0-", std::to_string(probe_bytes - 1))};
   webdav::Stream stream = client_->open_stream(*base, base->path, extra, webdav_options(opts_));
   const int status = stream.status;
   const std::string effective = stream.effective_url;
@@ -563,8 +625,7 @@ Result<storage::RedirectTarget> WebDavSource::redirect_target(const std::string&
   }
   if (status != 200 && status != 206) {
     stream.reset();
-    return err(ErrorCode::Storage, "重定向探测失败", cat("HTTP ", std::to_string(status)),
-               context);
+    return err(ErrorCode::Storage, "重定向探测失败", cat("HTTP ", std::to_string(status)), context);
   }
   if (effective.empty()) {
     stream.reset();
@@ -604,8 +665,8 @@ Result<storage::RedirectTarget> WebDavSource::redirect_target(const std::string&
   }
   stream.reset();
   if (got != probe_bytes) {
-    return err(ErrorCode::Storage, "重定向探测失败",
-               cat("只读到 ", std::to_string(got), " 字节"), context);
+    return err(ErrorCode::Storage, "重定向探测失败", cat("只读到 ", std::to_string(got), " 字节"),
+               context);
   }
 
   return storage::RedirectTarget{effective, response_size(status, headers)};
@@ -619,6 +680,201 @@ std::string WebDavSource::display_path(const std::string& key) const {
 std::string WebDavSource::uri(const std::string& key) const {
   auto normalized = normalize_key(key);
   return normalize_uri(url_for(normalized.ok() ? *normalized : key));
+}
+
+Status WebDavSource::ensure_collection(const std::string& collection_path) {
+  if (collection_path == "/") {
+    return {};
+  }
+
+  auto base = webdav_base(collection_path);
+  if (!base) {
+    return base.error();
+  }
+
+  std::string prefix;
+  std::size_t i = 1;
+  while (i <= collection_path.size()) {
+    const std::size_t slash = collection_path.find('/', i);
+    const std::size_t end = (slash == std::string::npos) ? collection_path.size() : slash;
+    const std::string segment = collection_path.substr(i, end - i);
+    i = end + 1;
+    if (segment.empty()) {
+      continue;
+    }
+    prefix += '/';
+    prefix += segment;
+
+    const std::string path = path_for(prefix);
+    const webdav::Response resp =
+        client_->request(*base, path, "MKCOL", {}, "", webdav_options(opts_));
+    if (resp.status == 0) {
+      return err(ErrorCode::Network, "创建目录失败（无法连接或不完整响应）", "",
+                 redact_uri(url_for(prefix)));
+    }
+    if (resp.status == 201 || resp.status == 405) {
+      // 201 新建成功；405 表示已存在（规范允许服务器这样返回）。
+      continue;
+    }
+    return err(ErrorCode::Storage, "创建目录失败", cat("HTTP ", std::to_string(resp.status)),
+               redact_uri(url_for(prefix)));
+  }
+  return {};
+}
+
+Status WebDavSource::ensure_parents(const std::string& normalized_key, bool create_parents) {
+  const std::string parent = parent_path(normalized_key);
+  if (create_parents) {
+    return ensure_collection(parent);
+  }
+
+  auto base = webdav_base(parent);
+  if (!base) {
+    return base.error();
+  }
+  const std::string context = redact_uri(url_for(parent));
+  const webdav::Response resp = client_->propfind(*base, base->path, 0, webdav_options(opts_));
+  if (resp.status == 0) {
+    return err(ErrorCode::Network, "父目录检查失败（无法连接或不完整响应）", "", context);
+  }
+  if (resp.status == 404) {
+    return err(ErrorCode::NotFound, "父目录不存在", "HTTP 404", context);
+  }
+  if (resp.status != 207) {
+    return err(ErrorCode::Storage, "父目录检查失败", cat("HTTP ", std::to_string(resp.status)),
+               context);
+  }
+  return {};
+}
+
+Result<std::unique_ptr<io::IByteWriter>>
+WebDavSource::open_write(const std::string& key, const storage::UploadOptions& options) {
+  auto normalized = normalize_key(key);
+  if (!normalized) {
+    return normalized.error();
+  }
+  if (*normalized == "/") {
+    return err(ErrorCode::InvalidArgument, "不能把存储根当文件写入", "",
+               redact_uri(url_for(*normalized)));
+  }
+  if (!options.size.has_value()) {
+    return err(ErrorCode::InvalidArgument, "WebDAV 上传必须提供 size", "",
+               redact_uri(url_for(*normalized)));
+  }
+
+  auto base = webdav_base(*normalized);
+  if (!base) {
+    return base.error();
+  }
+  const std::string context = redact_uri(url_for(*normalized));
+
+  auto parents = ensure_parents(*normalized, options.create_parents);
+  if (!parents) {
+    return parents.error();
+  }
+
+  std::vector<std::string> extra;
+  if (!options.overwrite) {
+    const webdav::Response probe = client_->propfind(*base, base->path, 0, webdav_options(opts_));
+    if (probe.status == 0) {
+      return err(ErrorCode::Network, "目标检查失败（无法连接或不完整响应）", "", context);
+    }
+    if (probe.status == 207) {
+      return err(ErrorCode::Conflict, "目标已存在", "HTTP 207", context);
+    }
+    if (probe.status != 404) {
+      return err(ErrorCode::Storage, "目标检查失败", cat("HTTP ", std::to_string(probe.status)),
+                 context);
+    }
+    extra.emplace_back("If-None-Match: *");
+  }
+
+  webdav::Upload upload =
+      client_->open_upload(*base, base->path, extra, *options.size, webdav_options(opts_));
+  if (!upload.write || !upload.finish) {
+    return err(ErrorCode::Internal, "上传句柄无效", "", context);
+  }
+  return std::unique_ptr<io::IByteWriter>(
+      new WebDavWriter(std::move(upload), *options.size, context));
+}
+
+Status WebDavSource::move(const std::string& from, const std::string& to,
+                          const storage::MoveOptions& options) {
+  auto normalized_from = normalize_key(from);
+  if (!normalized_from) {
+    return normalized_from.error();
+  }
+  auto normalized_to = normalize_key(to);
+  if (!normalized_to) {
+    return normalized_to.error();
+  }
+  if (*normalized_to == "/") {
+    return err(ErrorCode::InvalidArgument, "不能把存储根当移动目标", "",
+               redact_uri(url_for(*normalized_to)));
+  }
+
+  auto source = webdav_base(*normalized_from);
+  if (!source) {
+    return source.error();
+  }
+  auto target = webdav_base(*normalized_to);
+  if (!target) {
+    return target.error();
+  }
+  const std::string context = redact_uri(url_for(*normalized_to));
+
+  if (options.create_parents) {
+    auto parents = ensure_collection(parent_path(*normalized_to));
+    if (!parents) {
+      return parents.error();
+    }
+  }
+
+  std::vector<std::string> extra{
+      cat("Destination: ", webdav::buildUrl(*target, webdav::encodeSpaces(target->path))),
+      cat("Overwrite: ", options.overwrite ? "T" : "F")};
+
+  const webdav::Response resp =
+      client_->request(*source, source->path, "MOVE", extra, "", webdav_options(opts_));
+  if (resp.status == 0) {
+    return err(ErrorCode::Network, "移动失败（无法连接或不完整响应）", "", context);
+  }
+  if (resp.status == 201 || resp.status == 204 || resp.status == 200) {
+    return {};
+  }
+  if (resp.status == 404) {
+    return err(ErrorCode::NotFound, "移动源不存在", "HTTP 404", context);
+  }
+  if (resp.status == 412) {
+    return err(ErrorCode::Conflict, "移动目标已存在", "HTTP 412", context);
+  }
+  return err(ErrorCode::Storage, "移动失败", cat("HTTP ", std::to_string(resp.status)), context);
+}
+
+Status WebDavSource::remove(const std::string& key) {
+  auto normalized = normalize_key(key);
+  if (!normalized) {
+    return normalized.error();
+  }
+  if (*normalized == "/") {
+    return err(ErrorCode::InvalidArgument, "不能删除存储根", "", redact_uri(url_for(*normalized)));
+  }
+
+  auto base = webdav_base(*normalized);
+  if (!base) {
+    return base.error();
+  }
+  const std::string context = redact_uri(url_for(*normalized));
+
+  const webdav::Response resp =
+      client_->request(*base, base->path, "DELETE", {}, "", webdav_options(opts_));
+  if (resp.status == 0) {
+    return err(ErrorCode::Network, "删除失败（无法连接或不完整响应）", "", context);
+  }
+  if (resp.status == 200 || resp.status == 204 || resp.status == 404) {
+    return {};
+  }
+  return err(ErrorCode::Storage, "删除失败", cat("HTTP ", std::to_string(resp.status)), context);
 }
 
 } // namespace sb::storage::webdav

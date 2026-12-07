@@ -65,7 +65,7 @@ webdav::Stream string_stream(std::shared_ptr<std::string> data) {
   return stream;
 }
 
-TEST(UnitWebdavSource, AdvertisesAllReadCapabilities) {
+TEST(UnitWebdavSource, AdvertisesAllCapabilities) {
   auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
   WebDavSource source(make_spec(), make_config(), mock);
 
@@ -78,6 +78,7 @@ TEST(UnitWebdavSource, AdvertisesAllReadCapabilities) {
   EXPECT_NE(dynamic_cast<storage::IStreamable*>(&source), nullptr);
   EXPECT_NE(dynamic_cast<storage::IRedirectable*>(&source), nullptr);
   EXPECT_NE(dynamic_cast<storage::ILocatable*>(&source), nullptr);
+  EXPECT_NE(dynamic_cast<storage::IUploadable*>(&source), nullptr);
 }
 
 TEST(UnitWebdavSource, ListMapsKeysAndSkipsSelf) {
@@ -116,8 +117,8 @@ TEST(UnitWebdavSource, ListRejectsBadKeysAndHttpErrors) {
 
   EXPECT_CALL(*mock, propfind(testing::_, "/dav/", 1, testing::_))
       .WillOnce(testing::Return(webdav::Response{404, "", {}}));
-  expect_error(source.list("/", [](const ObjectRef&) { return Status{}; }),
-               ErrorCode::Storage, "列目录失败");
+  expect_error(source.list("/", [](const ObjectRef&) { return Status{}; }), ErrorCode::Storage,
+               "列目录失败");
 }
 
 TEST(UnitWebdavSource, StatMapsKeyAndRetriesTrailingSlash) {
@@ -194,9 +195,8 @@ TEST(UnitWebdavSource, OpenStreamSkipsWhenServerIgnoresRange) {
   auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
   WebDavSource source(make_spec(), make_config(), mock);
 
-  EXPECT_CALL(*mock,
-              open_stream(testing::_, "/dav/a.flac",
-                          testing::ElementsAre("Range: bytes=2-"), testing::_))
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac", testing::ElementsAre("Range: bytes=2-"),
+                                 testing::_))
       .WillOnce(testing::Return(string_stream(std::make_shared<std::string>("0123456789"))));
 
   auto stream = source.open_stream("/a.flac", 2);
@@ -213,9 +213,8 @@ TEST(UnitWebdavSource, RedirectReturnsEffectiveUrlEvenWithout3xx) {
   auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
   WebDavSource source(make_spec(), make_config(true), mock);
 
-  EXPECT_CALL(*mock,
-              open_stream(testing::_, "/dav/a.flac",
-                          testing::ElementsAre("Range: bytes=0-0"), testing::_))
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac",
+                                 testing::ElementsAre("Range: bytes=0-0"), testing::_))
       .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
                    const webdav::ClientOptions&) {
         webdav::Stream stream;
@@ -238,9 +237,8 @@ TEST(UnitWebdavSource, RedirectReturnsEffectiveUrlEvenWithout3xx) {
   ASSERT_TRUE(target->size.has_value());
   EXPECT_EQ(*target->size, 1234);
 
-  EXPECT_CALL(*mock,
-              open_stream(testing::_, "/dav/a.flac",
-                          testing::ElementsAre("Range: bytes=0-0"), testing::_))
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac",
+                                 testing::ElementsAre("Range: bytes=0-0"), testing::_))
       .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
                    const webdav::ClientOptions&) {
         webdav::Stream stream;
@@ -282,9 +280,8 @@ TEST(UnitWebdavSource, OpenStreamReportsTotalSize) {
   auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
   WebDavSource source(make_spec(), make_config(), mock);
 
-  EXPECT_CALL(*mock,
-              open_stream(testing::_, "/dav/a.flac",
-                          testing::ElementsAre("Range: bytes=2-"), testing::_))
+  EXPECT_CALL(*mock, open_stream(testing::_, "/dav/a.flac", testing::ElementsAre("Range: bytes=2-"),
+                                 testing::_))
       .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
                    const webdav::ClientOptions&) {
         webdav::Stream stream;
@@ -350,6 +347,294 @@ TEST(UnitWebdavSource, RedirectFailsWhenProbeReadsNoBytes) {
   auto result = source.redirect_target("/a.flac", 1);
   expect_error(result, ErrorCode::Storage, "重定向探测失败");
   EXPECT_NE(result.error().detail.find("只读到 0 字节"), std::string::npos);
+}
+
+TEST(UnitWebdavSource, OpenWriteCreatesParentsAndStreamsPut) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock,
+                request(testing::_, "/dav/data", "MKCOL", testing::_, testing::_, testing::_))
+        .WillOnce(testing::Return(webdav::Response{201, "", {}}));
+    EXPECT_CALL(*mock,
+                request(testing::_, "/dav/data/ab", "MKCOL", testing::_, testing::_, testing::_))
+        .WillOnce(testing::Return(webdav::Response{201, "", {}}));
+    EXPECT_CALL(*mock,
+                request(testing::_, "/dav/data/ab/cd", "MKCOL", testing::_, testing::_, testing::_))
+        .WillOnce(testing::Return(webdav::Response{201, "", {}}));
+  }
+
+  auto written = std::make_shared<std::string>();
+  auto finished = std::make_shared<bool>(false);
+  EXPECT_CALL(*mock, open_upload(testing::_, "/dav/data/ab/cd/x.png", testing::_,
+                                 testing::Eq(std::uint64_t{5}), testing::_))
+      .WillOnce([written, finished](const webdav::Url&, const std::string&,
+                                    const std::vector<std::string>&, std::uint64_t,
+                                    const webdav::ClientOptions&) {
+        webdav::Upload upload;
+        upload.write = [written](const char* buf, std::size_t n) {
+          written->append(buf, n);
+          return static_cast<long long>(n);
+        };
+        upload.finish = [finished]() {
+          *finished = true;
+          return 201;
+        };
+        upload.abort = [] {};
+        return upload;
+      });
+
+  storage::UploadOptions options;
+  options.size = 5;
+  options.overwrite = true;
+  options.create_parents = true;
+  auto writer = source.open_write("/data/ab/cd/x.png", options);
+  ASSERT_TRUE(writer.ok()) << writer.error().message;
+
+  const std::string payload = "hello";
+  ASSERT_TRUE((*writer)->write(payload.data(), payload.size()).ok());
+  EXPECT_TRUE((*writer)->finish().ok());
+  EXPECT_EQ(*written, payload);
+  EXPECT_TRUE(*finished);
+}
+
+TEST(UnitWebdavSource, OpenWriteRequiresSizeAndRejectsRoot) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  storage::UploadOptions no_size;
+  no_size.create_parents = true;
+  expect_error(source.open_write("/data/x.png", no_size), ErrorCode::InvalidArgument, "size");
+
+  storage::UploadOptions options;
+  options.size = 1;
+  expect_error(source.open_write("/", options), ErrorCode::InvalidArgument, "存储根");
+}
+
+TEST(UnitWebdavSource, OpenWriteWithoutCreateParentsChecksParent) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, propfind(testing::_, "/dav/data/ab/cd", 0, testing::_))
+      .WillOnce(testing::Return(webdav::Response{404, "", {}}));
+  EXPECT_CALL(*mock, request(testing::_, testing::_, "MKCOL", testing::_, testing::_, testing::_))
+      .Times(0);
+
+  storage::UploadOptions options;
+  options.size = 1;
+  options.overwrite = true;
+  expect_error(source.open_write("/data/ab/cd/x.png", options), ErrorCode::NotFound,
+               "父目录不存在");
+}
+
+TEST(UnitWebdavSource, OpenWriteRejectsExistingTarget) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, propfind(testing::_, "/dav/data/ab/cd", 0, testing::_))
+      .WillOnce(testing::Return(webdav::Response{207, propfind_xml(), {}}));
+  EXPECT_CALL(*mock, propfind(testing::_, "/dav/data/ab/cd/x.png", 0, testing::_))
+      .WillOnce(testing::Return(webdav::Response{207, propfind_xml(), {}}));
+
+  storage::UploadOptions options;
+  options.size = 1;
+  options.overwrite = false;
+  expect_error(source.open_write("/data/ab/cd/x.png", options), ErrorCode::Conflict, "目标已存在");
+}
+
+TEST(UnitWebdavSource, OpenWriteAddsIfNoneMatchWhenTargetAbsent) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, propfind(testing::_, "/dav/data/ab/cd", 0, testing::_))
+      .WillOnce(testing::Return(webdav::Response{207, propfind_xml(), {}}));
+  EXPECT_CALL(*mock, propfind(testing::_, "/dav/data/ab/cd/x.png", 0, testing::_))
+      .WillOnce(testing::Return(webdav::Response{404, "", {}}));
+
+  auto created = std::make_shared<bool>(false);
+  EXPECT_CALL(*mock, open_upload(testing::_, "/dav/data/ab/cd/x.png",
+                                 testing::ElementsAre("If-None-Match: *"), testing::_, testing::_))
+      .WillOnce([created](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                          std::uint64_t, const webdav::ClientOptions&) {
+        *created = true;
+        webdav::Upload upload;
+        upload.write = [](const char*, std::size_t n) { return static_cast<long long>(n); };
+        upload.finish = [] { return 201; };
+        upload.abort = [] {};
+        return upload;
+      });
+
+  storage::UploadOptions options;
+  options.size = 1;
+  options.overwrite = false;
+  auto writer = source.open_write("/data/ab/cd/x.png", options);
+  ASSERT_TRUE(writer.ok()) << writer.error().message;
+  EXPECT_TRUE(*created);
+  ASSERT_TRUE((*writer)->write("x", 1).ok());
+  EXPECT_TRUE((*writer)->finish().ok());
+}
+
+TEST(UnitWebdavSource, OpenWriteFinishRejectsByteCountMismatch) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, testing::_, "MKCOL", testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Return(webdav::Response{201, "", {}}));
+  EXPECT_CALL(*mock, open_upload(testing::_, "/dav/data/x.png", testing::_,
+                                 testing::Eq(std::uint64_t{4}), testing::_))
+      .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                   std::uint64_t, const webdav::ClientOptions&) {
+        webdav::Upload upload;
+        upload.write = [](const char*, std::size_t n) { return static_cast<long long>(n); };
+        upload.finish = [] { return 200; };
+        upload.abort = [] {};
+        return upload;
+      });
+
+  storage::UploadOptions options;
+  options.size = 4;
+  options.overwrite = true;
+  options.create_parents = true;
+  auto writer = source.open_write("/data/x.png", options);
+  ASSERT_TRUE(writer.ok()) << writer.error().message;
+
+  ASSERT_TRUE((*writer)->write("abc", 3).ok());
+  expect_error((*writer)->finish(), ErrorCode::Io, "写入字节数与声明不一致");
+}
+
+TEST(UnitWebdavSource, OpenWriteFinishMapsPreconditionFailure) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, testing::_, "MKCOL", testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Return(webdav::Response{201, "", {}}));
+  EXPECT_CALL(*mock, open_upload(testing::_, "/dav/data/x.png", testing::_,
+                                 testing::Eq(std::uint64_t{1}), testing::_))
+      .WillOnce([](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                   std::uint64_t, const webdav::ClientOptions&) {
+        webdav::Upload upload;
+        upload.write = [](const char*, std::size_t n) { return static_cast<long long>(n); };
+        upload.finish = [] { return 412; };
+        upload.abort = [] {};
+        return upload;
+      });
+
+  storage::UploadOptions options;
+  options.size = 1;
+  options.overwrite = true;
+  options.create_parents = true;
+  auto writer = source.open_write("/data/x.png", options);
+  ASSERT_TRUE(writer.ok()) << writer.error().message;
+
+  ASSERT_TRUE((*writer)->write("x", 1).ok());
+  expect_error((*writer)->finish(), ErrorCode::Conflict, "目标已存在");
+}
+
+TEST(UnitWebdavSource, OpenWriteAbortsUnfinishedWriter) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, testing::_, "MKCOL", testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Return(webdav::Response{201, "", {}}));
+  auto aborted = std::make_shared<bool>(false);
+  EXPECT_CALL(*mock, open_upload(testing::_, "/dav/data/x.png", testing::_,
+                                 testing::Eq(std::uint64_t{1}), testing::_))
+      .WillOnce([aborted](const webdav::Url&, const std::string&, const std::vector<std::string>&,
+                          std::uint64_t, const webdav::ClientOptions&) {
+        webdav::Upload upload;
+        upload.write = [](const char*, std::size_t n) { return static_cast<long long>(n); };
+        upload.finish = [] { return 200; };
+        upload.abort = [aborted] { *aborted = true; };
+        return upload;
+      });
+
+  storage::UploadOptions options;
+  options.size = 1;
+  options.overwrite = true;
+  options.create_parents = true;
+  auto writer = source.open_write("/data/x.png", options);
+  ASSERT_TRUE(writer.ok()) << writer.error().message;
+  ASSERT_TRUE((*writer)->write("x", 1).ok());
+  // 析构未 finish 的 writer 必须中止传输。
+  { auto discarded = std::move(*writer); }
+  EXPECT_TRUE(*aborted);
+}
+
+TEST(UnitWebdavSource, MoveSendsDestinationAndOverwrite) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, "/dav/tmp/a", "MOVE",
+                             testing::ElementsAre("Destination: http://h:1/dav/data/bb/bb/x.png",
+                                                  "Overwrite: T"),
+                             testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{201, "", {}}));
+
+  ASSERT_TRUE(source.move("/tmp/a", "/data/bb/bb/x.png", storage::MoveOptions{true, false}).ok());
+}
+
+TEST(UnitWebdavSource, MoveCreatesParentsAndEncodesSpaces) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, "/dav/data", "MKCOL", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{405, "", {}}));
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/data/bb", "MKCOL", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{201, "", {}}));
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/data/bb/bb", "MKCOL", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{405, "", {}}));
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/tmp/a", "MOVE",
+                      testing::ElementsAre("Destination: http://h:1/dav/data/bb/bb/x%20y.png",
+                                           "Overwrite: F"),
+                      testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{204, "", {}}));
+
+  ASSERT_TRUE(source.move("/tmp/a", "/data/bb/bb/x y.png", storage::MoveOptions{false, true}).ok());
+}
+
+TEST(UnitWebdavSource, MoveMapsNotFoundAndPrecondition) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock, request(testing::_, "/dav/tmp/a", "MOVE", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{404, "", {}}));
+  expect_error(source.move("/tmp/a", "/data/x.png", storage::MoveOptions{}), ErrorCode::NotFound,
+               "移动源不存在");
+
+  EXPECT_CALL(*mock, request(testing::_, "/dav/tmp/a", "MOVE", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{412, "", {}}));
+  expect_error(source.move("/tmp/a", "/data/x.png", storage::MoveOptions{}), ErrorCode::Conflict,
+               "移动目标已存在");
+}
+
+TEST(UnitWebdavSource, RemoveTreatsMissingAsSuccess) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/data/x.png", "DELETE", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{404, "", {}}));
+  EXPECT_TRUE(source.remove("/data/x.png").ok());
+
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/data/y.png", "DELETE", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{204, "", {}}));
+  EXPECT_TRUE(source.remove("/data/y.png").ok());
+}
+
+TEST(UnitWebdavSource, RemoveMapsConnectionFailure) {
+  auto mock = std::make_shared<testing::NiceMock<::sb::test::MockWebDav>>();
+  WebDavSource source(make_spec(), make_config(), mock);
+
+  EXPECT_CALL(*mock,
+              request(testing::_, "/dav/data/x.png", "DELETE", testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(webdav::Response{0, "", {}}));
+  expect_error(source.remove("/data/x.png"), ErrorCode::Network);
 }
 
 TEST(UnitWebdavSource, LocatableUsesBasePathAndUrl) {

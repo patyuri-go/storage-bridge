@@ -5,11 +5,15 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 namespace sb::storage::webdav {
@@ -137,6 +141,8 @@ void ensureCurlGlobal() {
 }
 
 // 空格必须编码，否则 libcurl 会直接拒绝该 URL
+} // namespace
+
 std::string encodeSpaces(const std::string& path) {
   std::string out;
   out.reserve(path.size());
@@ -149,6 +155,8 @@ std::string encodeSpaces(const std::string& path) {
   }
   return out;
 }
+
+namespace {
 
 void applyCommonOptions(CURL* handle, const Url& target, const ClientOptions& opts,
                         const std::string& url) {
@@ -576,6 +584,165 @@ Stream openStream(const Url& base, const std::string& path, const std::vector<st
   }
   s.close = [state]() { state->shutdown(); };
   return s;
+}
+
+namespace {
+
+constexpr std::size_t kUploadQueueBytes = 256 * 1024;
+
+struct UploadState {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::string> chunks;
+  std::size_t queued = 0;
+  bool closed = false;
+  bool aborted = false;
+  bool started = false;
+
+  CURL* easy = nullptr;
+  curl_slist* headers = nullptr;
+  std::mutex wake_mu;
+  std::condition_variable wake_cv;
+  int transport_status = 0;
+  bool transport_done = false;
+  bool transport_failed = false;
+  std::uint64_t sent = 0;
+
+  ~UploadState() {
+    if (easy != nullptr) {
+      curl_easy_cleanup(easy);
+      easy = nullptr;
+    }
+    if (headers != nullptr) {
+      curl_slist_free_all(headers);
+      headers = nullptr;
+    }
+  }
+};
+
+std::size_t uploadRead(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
+  auto* state = static_cast<UploadState*>(userdata);
+  const std::size_t want = size * nmemb;
+  std::unique_lock<std::mutex> lock(state->mu);
+  state->cv.wait(lock, [&] { return !state->chunks.empty() || state->closed || state->aborted; });
+  if (state->aborted) {
+    return CURL_READFUNC_ABORT;
+  }
+  if (state->chunks.empty()) {
+    return 0;
+  }
+  std::string& front = state->chunks.front();
+  const std::size_t take = std::min(want, front.size());
+  std::memcpy(ptr, front.data(), take);
+  state->sent += take;
+  if (take == front.size()) {
+    state->queued -= front.size();
+    state->chunks.pop_front();
+  } else {
+    front.erase(0, take);
+    state->queued -= take;
+  }
+  lock.unlock();
+  state->cv.notify_all();
+  return take;
+}
+
+} // namespace
+
+Upload openUpload(const Url& base, const std::string& path, const std::vector<std::string>& extra,
+                  std::uint64_t content_length, const ClientOptions& opts) {
+  ensureCurlGlobal();
+
+  auto state = std::make_shared<UploadState>();
+  state->easy = curl_easy_init();
+  if (state->easy == nullptr) {
+    return Upload{};
+  }
+
+  applyCommonOptions(state->easy, base, opts, buildUrl(base, encodeSpaces(path)));
+  curl_easy_setopt(state->easy, CURLOPT_UPLOAD, 1L);
+  curl_easy_setopt(state->easy, CURLOPT_READFUNCTION, uploadRead);
+  curl_easy_setopt(state->easy, CURLOPT_READDATA, state.get());
+  curl_easy_setopt(state->easy, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(content_length));
+  curl_easy_setopt(state->easy, CURLOPT_CUSTOMREQUEST, "PUT");
+  // 上传响应体不需要读取内容，但也不能让 curl 写到 stdout。
+  curl_easy_setopt(state->easy, CURLOPT_WRITEFUNCTION,
+                   static_cast<curl_write_callback>([](char*, std::size_t size, std::size_t nmemb,
+                                                       void*) { return size * nmemb; }));
+
+  curl_slist* headers = nullptr;
+  for (const auto& h : extra) {
+    headers = curl_slist_append(headers, h.c_str());
+  }
+  if (headers != nullptr) {
+    curl_easy_setopt(state->easy, CURLOPT_HTTPHEADER, headers);
+  }
+  state->headers = headers;
+
+  // 传输线程只做 curl_easy_perform；生命周期由 shared_ptr 保证。
+  std::thread([state]() {
+    const CURLcode rc = curl_easy_perform(state->easy);
+    long status = 0;
+    curl_easy_getinfo(state->easy, CURLINFO_RESPONSE_CODE, &status);
+    {
+      std::lock_guard<std::mutex> lock(state->wake_mu);
+      state->transport_failed = (rc != CURLE_OK);
+      state->transport_status = state->transport_failed ? 0 : static_cast<int>(status);
+      state->transport_done = true;
+    }
+    state->wake_cv.notify_all();
+  }).detach();
+
+  Upload upload;
+  upload.write = [state](const char* buf, std::size_t n) -> long long {
+    if (n == 0) {
+      return 0;
+    }
+    std::unique_lock<std::mutex> lock(state->mu);
+    state->cv.wait(lock, [&] {
+      return state->aborted || state->closed || state->queued == 0 ||
+             state->queued + n <= kUploadQueueBytes;
+    });
+    if (state->aborted || state->closed) {
+      return -1;
+    }
+    state->chunks.emplace_back(buf, n);
+    state->queued += n;
+    lock.unlock();
+    state->cv.notify_all();
+    return static_cast<long long>(n);
+  };
+  upload.finish = [state]() -> int {
+    {
+      std::lock_guard<std::mutex> lock(state->mu);
+      state->closed = true;
+    }
+    state->cv.notify_all();
+    std::unique_lock<std::mutex> lock(state->wake_mu);
+    state->wake_cv.wait(lock, [&] { return state->transport_done; });
+    return state->transport_status;
+  };
+  upload.abort = [state]() {
+    {
+      std::lock_guard<std::mutex> lock(state->mu);
+      if (state->aborted) {
+        return;
+      }
+      state->aborted = true;
+      state->chunks.clear();
+      state->queued = 0;
+    }
+    state->cv.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(state->wake_mu);
+      if (state->transport_done) {
+        return;
+      }
+    }
+    std::unique_lock<std::mutex> lock(state->wake_mu);
+    state->wake_cv.wait(lock, [&] { return state->transport_done; });
+  };
+  return upload;
 }
 
 std::vector<Resource> parsePropfind(const std::string& xml) {
