@@ -2,7 +2,7 @@
 
 #include "job.hpp"
 #include "storage/source.hpp"
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 
 #include <cstdint>
 #include <memory>

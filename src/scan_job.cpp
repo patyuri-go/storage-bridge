@@ -2,7 +2,7 @@
 
 #include "hasher.hpp"
 #include "job_worker.hpp"
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "util.hpp"
 
 #include <trantor/utils/Logger.h>

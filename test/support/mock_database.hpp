@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 
 #include <gmock/gmock.h>
 

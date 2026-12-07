@@ -1,4 +1,4 @@
-#include "pg_store.hpp"
+#include "db/internal/pg_store.hpp"
 
 #include "util.hpp"
 
@@ -9,6 +9,9 @@
 #include <trantor/utils/Logger.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace sb {
@@ -369,6 +372,132 @@ Status PgStore::mark_location_failed(const std::string& entity_id, const std::st
     return {};
   } catch (const soci::soci_error& e) {
     return translate("写入 entity_locations.failed_at 失败", e, key);
+  }
+}
+
+// ---- IEntityRepository ----
+
+Result<std::optional<std::string>> PgStore::find_location_by_sha(const std::string& storage_id,
+                                                                 const std::string& sha256) {
+  try {
+    std::string entity_id;
+    soci::indicator ind = soci::i_null;
+    soci::statement st = (db_->prepare << "select l.entity_id::text "
+                                         "from entity_locations l "
+                                         "join entities e on e.entity_id = l.entity_id "
+                                         "where l.storage_id = CAST(:s AS uuid) "
+                                         "and e.sha256 = :sha "
+                                         "limit 1",
+                          soci::into(entity_id, ind), soci::use(storage_id), soci::use(sha256));
+    st.execute(false);
+    if (!st.fetch() || ind != soci::i_ok) {
+      return std::optional<std::string>{};
+    }
+    return std::optional<std::string>{entity_id};
+  } catch (const soci::soci_error& e) {
+    return translate("查询同库同哈希的位置失败", e, storage_id);
+  }
+}
+
+Result<std::optional<EntityRef>> PgStore::find_entity_by_sha(const std::string& sha256) {
+  try {
+    EntityRef ref;
+    long long size = 0;
+    soci::indicator mime_ind = soci::i_null;
+    soci::statement st = (db_->prepare << "select entity_id::text, size, mime_type "
+                                         "from entities where sha256 = :sha",
+                          soci::into(ref.entity_id), soci::into(size),
+                          soci::into(ref.mime_type, mime_ind), soci::use(sha256));
+    st.execute(false);
+    if (!st.fetch()) {
+      return std::optional<EntityRef>{};
+    }
+    ref.size = static_cast<std::uint64_t>(size);
+    if (mime_ind != soci::i_ok) {
+      ref.mime_type.clear();
+    }
+    return std::optional<EntityRef>{std::move(ref)};
+  } catch (const soci::soci_error& e) {
+    return translate("查询实体失败", e, sha256);
+  }
+}
+
+Status PgStore::with_transaction(const std::function<Status(IEntityRepository&)>& body) {
+  if (in_transaction_) {
+    return err(ErrorCode::Conflict, "不支持嵌套事务");
+  }
+  in_transaction_ = true;
+  struct Reset {
+    bool& flag;
+    ~Reset() { flag = false; }
+  } reset{in_transaction_};
+
+  try {
+    soci::transaction tr(*db_);
+    Status st = body(*this);
+    if (!st) {
+      tr.rollback();
+      return st;
+    }
+    tr.commit();
+    return {};
+  } catch (const soci::soci_error& e) {
+    return translate("事务执行失败", e, "");
+  } catch (const std::exception& e) {
+    return err(ErrorCode::Internal, "事务执行异常", e.what());
+  }
+}
+
+Result<EntityRef> PgStore::find_or_create_entity(const std::string& sha256, std::uint64_t size,
+                                                 const std::string& mime_type) {
+  try {
+    EntityRef ref;
+    long long db_size = 0;
+    soci::indicator mime_ind = soci::i_null;
+    const long long wanted = static_cast<long long>(size);
+    soci::statement st =
+        (db_->prepare << "insert into entities(sha256, size, mime_type) "
+                         "values(:sha, :size, :mime) "
+                         "on conflict (sha256) do update set sha256 = excluded.sha256 "
+                         "returning entity_id::text, size, mime_type",
+         soci::into(ref.entity_id), soci::into(db_size), soci::into(ref.mime_type, mime_ind),
+         soci::use(sha256), soci::use(wanted), soci::use(mime_type));
+    st.execute(false);
+    if (!st.fetch()) {
+      return err(ErrorCode::Postgres, "写入实体后没有返回记录", "", sha256);
+    }
+    ref.size = static_cast<std::uint64_t>(db_size);
+    if (mime_ind != soci::i_ok) {
+      ref.mime_type.clear();
+    }
+    return ref;
+  } catch (const soci::soci_error& e) {
+    return translate("写入实体失败", e, sha256);
+  }
+}
+
+Status PgStore::upsert_location(const std::string& entity_id, const std::string& storage_id,
+                                const std::string& key) {
+  try {
+    std::string returned;
+    soci::indicator ind = soci::i_null;
+    soci::statement st =
+        (db_->prepare << "insert into entity_locations"
+                         "(entity_id, storage_id, key, state, verified_at, failed_at) "
+                         "values(CAST(:e AS uuid), CAST(:s AS uuid), :k, 'available', now(), null) "
+                         "on conflict (storage_id, key) do update set "
+                         "entity_id = excluded.entity_id, state = 'available', "
+                         "verified_at = now(), failed_at = null "
+                         "where entity_locations.entity_id = excluded.entity_id "
+                         "returning entity_id::text",
+         soci::into(returned, ind), soci::use(entity_id), soci::use(storage_id), soci::use(key));
+    st.execute(false);
+    if (!st.fetch() || ind != soci::i_ok) {
+      return err(ErrorCode::Conflict, "(storage_id, key) 已指向其他实体", "", key);
+    }
+    return {};
+  } catch (const soci::soci_error& e) {
+    return translate("写入实体位置失败", e, key);
   }
 }
 

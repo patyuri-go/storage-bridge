@@ -1,7 +1,7 @@
 #include "support/test_runtime.hpp"
 
 #include "job_worker.hpp"
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/webdav/factory.hpp"
 #include "storage_registry/storage_registry.hpp"
 #include "support/fake_entity_repository.hpp"
@@ -12,7 +12,7 @@
 #include "util.hpp"
 #include "web/app_context.hpp"
 #include "web/bootstrap.hpp"
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 
 #include <drogon/drogon.h>
 
@@ -196,12 +196,11 @@ Status TestRuntime::start() {
   registry_ = std::make_shared<StorageRegistry>(std::make_shared<CompositeFactory>(
       webdav_, upload_store_));
   web::AppContext::instance().registry = registry_;
-  web::AppContext::instance().entity_repository = repository_;
 
   serve_returned_ = false;
   serve_error_.clear();
-  server_thread_ = std::thread([this, opts, pool = pool_]() {
-    const Status st = web::serve(opts, pool, *jobs_);
+  server_thread_ = std::thread([this, opts, pool = pool_, repo = repository_]() {
+    const Status st = web::serve(opts, pool, *jobs_, repo);
     std::lock_guard<std::mutex> lock(serve_mu_);
     serve_returned_ = true;
     if (!st) {

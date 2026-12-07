@@ -1,6 +1,6 @@
 #include "web/controllers/storage_controller.hpp"
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/spec.hpp"
 #include "storage/webdav/config.hpp"
 #include "storage_registry/storage_registry.hpp"

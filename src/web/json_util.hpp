@@ -1,9 +1,9 @@
 #pragma once
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "result.hpp"
 #include "web/app_context.hpp"
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 
 #include <drogon/drogon.h>
 #include <json/json.h>

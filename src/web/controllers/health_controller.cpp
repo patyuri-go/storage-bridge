@@ -1,6 +1,6 @@
 #include "web/controllers/health_controller.hpp"
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "web/json_util.hpp"
 
 #include <json/json.h>

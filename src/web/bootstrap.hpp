@@ -10,6 +10,7 @@
 namespace sb {
 
 class DbPool;
+class IEntityRepository;
 class JobWorker;
 
 namespace web {
@@ -42,7 +43,9 @@ struct ServerOptions {
 //   GET  /api/health                 200 ok / 503 degraded
 //
 // 另外 GET / 会 302 到 /ui/（文件树页面，静态资源来自 web_root）。
-Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& jobs);
+// repository 为空表示上传功能关闭（接口返回 501）；生产由 main 注入 PgEntityRepository。
+Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& jobs,
+             std::shared_ptr<IEntityRepository> repository);
 
 } // namespace web
 } // namespace sb

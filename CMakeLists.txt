@@ -51,9 +51,10 @@ add_library(storage_bridge_core STATIC
   src/storage/webdav/transport.cpp
   src/storage_registry/storage_registry.cpp
   src/config.cpp
-  src/pg_store.cpp
+  src/db/db_pool.cpp
+  src/db/internal/pg_store.cpp
+  src/db/internal/pg_entity_repository.cpp
   src/web/app_context.cpp
-  src/web/db_pool.cpp
   src/web/entity_lookup.cpp
   src/web/json_util.cpp
   src/web/storage_input.cpp)

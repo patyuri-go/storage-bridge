@@ -1,6 +1,6 @@
 #include "upload/upload_transaction.hpp"
 
-#include "entity_repository.hpp"
+#include "db/entity_repository.hpp"
 #include "hasher.hpp"
 #include "io/cache_file.hpp"
 #include "storage/source.hpp"

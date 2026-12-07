@@ -1,6 +1,6 @@
 #include "storage_registry/storage_registry.hpp"
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/source_factory.hpp"
 #include "storage/spec.hpp"
 #include "util.hpp"

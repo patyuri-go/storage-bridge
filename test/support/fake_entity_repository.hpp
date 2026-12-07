@@ -1,6 +1,6 @@
 #pragma once
 
-#include "entity_repository.hpp"
+#include "db/entity_repository.hpp"
 
 #include <cstdint>
 #include <functional>

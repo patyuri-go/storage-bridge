@@ -1,8 +1,9 @@
 #include "config.hpp"
+#include "db/db_pool.hpp"
+#include "db/internal/pg_entity_repository.hpp"
 #include "job_worker.hpp"
 #include "util.hpp"
 #include "web/bootstrap.hpp"
-#include "web/db_pool.hpp"
 
 #include <trantor/utils/Logger.h>
 
@@ -159,6 +160,13 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // 上传提交专用的仓库连接：独立于 DbPool，提交事务里做远端 MOVE 时不占 Web 线程
+  auto repository = PgEntityRepository::create(cfg.db);
+  if (!repository) {
+    std::cerr << "启动失败: " << repository.error().to_string() << "\n";
+    return 1;
+  }
+
   JobWorker jobs(cfg.server.scan_threads, 1000);
   if (Status st = jobs.start(); !st) {
     std::cerr << "启动失败: " << st.error().to_string() << "\n";
@@ -169,7 +177,7 @@ int main(int argc, char** argv) {
   LOG_INFO << cat("db threads:    ", std::to_string(cfg.server.db_threads));
   LOG_INFO << cat("max queue:     1000");
 
-  if (Status st = web::serve(web_opts, *pool, jobs); !st) {
+  if (Status st = web::serve(web_opts, *pool, jobs, *repository); !st) {
     std::cerr << "http 服务失败: " << st.error().to_string() << "\n";
     return 1;
   }

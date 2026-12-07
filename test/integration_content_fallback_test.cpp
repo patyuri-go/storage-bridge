@@ -2,7 +2,7 @@
 #include "support/integration_test.hpp"
 #include "support/json_helpers.hpp"
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/source.hpp"
 #include "storage/source_factory.hpp"
 #include "storage/spec.hpp"

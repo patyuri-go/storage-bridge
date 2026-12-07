@@ -1,7 +1,7 @@
 #include "web/controllers/scan_controller.hpp"
 
 #include "job_worker.hpp"
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "scan_job.hpp"
 #include "storage/source.hpp"
 #include "storage_registry/storage_registry.hpp"

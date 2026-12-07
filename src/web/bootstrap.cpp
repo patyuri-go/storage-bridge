@@ -1,15 +1,15 @@
 #include "web/bootstrap.hpp"
 
-#include "entity_repository.hpp"
+#include "db/entity_repository.hpp"
 #include "job_worker.hpp"
 #include "mime/mime_detector.hpp"
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/webdav/factory.hpp"
 #include "storage_registry/storage_registry.hpp"
 #include "upload/upload_transaction.hpp"
 #include "util.hpp"
 #include "web/app_context.hpp"
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 #include "storage/webdav/transport.hpp"
 #include "web/json_util.hpp"
 
@@ -78,11 +78,13 @@ void log_routes(const ServerOptions& opts, bool web_ready) {
 
 } // namespace
 
-Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& jobs) {
+Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& jobs,
+             std::shared_ptr<IEntityRepository> repository) {
   AppContext& ctx = AppContext::instance();
   ctx.db = std::move(db);
   ctx.jobs = &jobs;
   ctx.web_root = opts.web_root;
+  ctx.entity_repository = std::move(repository);
   if (!ctx.webdav) {
     ctx.webdav = std::make_shared<webdav::CurlWebDavClient>();
   }

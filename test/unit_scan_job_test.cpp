@@ -1,12 +1,12 @@
 #include "job_worker.hpp"
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "scan_job.hpp"
 #include "storage/source.hpp"
 #include "storage/webdav/source.hpp"
 #include "support/assertions.hpp"
 #include "support/mock_database.hpp"
 #include "support/mock_webdav.hpp"
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 
 #include <gtest/gtest.h>
 

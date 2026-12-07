@@ -3,7 +3,7 @@
 #include "support/json_helpers.hpp"
 #include "support/mock_webdav.hpp"
 
-#include "pg_store.hpp"
+#include "db/database.hpp"
 #include "storage/spec.hpp"
 #include "storage/webdav/transport.hpp"
 #include "storage_registry/storage_registry.hpp"

@@ -1,6 +1,6 @@
-#include "web/db_pool.hpp"
+#include "db/db_pool.hpp"
 
-#include "pg_store.hpp"
+#include "db/internal/pg_store.hpp"
 #include "util.hpp"
 
 #include <trantor/utils/Logger.h>
