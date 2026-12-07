@@ -20,6 +20,8 @@ drogon::HttpStatusCode status_for(ErrorCode code) {
     return drogon::k409Conflict;
   case ErrorCode::Busy:
     return drogon::k429TooManyRequests;
+  case ErrorCode::TooLarge:
+    return drogon::k413RequestEntityTooLarge;
   case ErrorCode::NotSupported:
     return drogon::k501NotImplemented;
   case ErrorCode::Disconnected:

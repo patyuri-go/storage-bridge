@@ -49,9 +49,10 @@ enum class UploadTaskState {
 };
 
 using UploadFuture = std::shared_future<Result<UploadResult>>;
+using UploadWriteFuture = std::shared_future<Status>;
 
 // 一个上传任务：负责本地缓存写入和一次提交。
-// open_writer()/abort()/state() 同步；commit() 把远端上传和写库交给管理器线程池。
+// open_writer()/write_from()/abort()/state() 同步；commit()/write_from() 的耗时工作交给管理器线程池。
 class IUploadTask {
 public:
   virtual ~IUploadTask() = default;
@@ -59,6 +60,10 @@ public:
   // 只能成功打开一次；第二次返回 Conflict。
   // 事务内部持有 writer 的 shared_ptr，这里返回 weak_ptr；调用方必须 lock() 后使用。
   virtual Result<std::weak_ptr<io::IByteWriter>> open_writer() = 0;
+
+  // 由内部线程池从 reader 拉取数据写缓存，立即返回 future（成功后任务进入 Written，可 commit）。
+  // 与 open_writer() 互斥：只能二选一，且只能在 Created 状态调用。
+  virtual Result<UploadWriteFuture> write_from(std::shared_ptr<io::IByteReader> reader) = 0;
 
   // 写流 finish 后才有值；未完成时返回 nullopt，探测失败返回错误。
   virtual Result<std::optional<mime::MimeInfo>> mime_info() = 0;
@@ -88,6 +93,10 @@ public:
   virtual Result<UploadFuture> commit(const std::string& task_id) = 0;
 
   virtual Status remove(const std::string& task_id) = 0;
+
+  // 停止接收新任务、中止所有未终结任务并清空任务表；幂等。
+  // 关停顺序：先 shutdown()，再让调用方关闭其它组件。
+  virtual void shutdown() {}
 };
 
 // 管理器构造参数。
@@ -95,6 +104,8 @@ struct UploadTransactionOptions {
   std::filesystem::path cache_dir;
   std::optional<std::uint64_t> max_bytes;
   std::size_t threads = 2;
+  // 请求体消费线程数（与 commit 池分开，避免慢上传饿死提交）。
+  std::size_t write_threads = 4;
   // 后台清理扫描间隔。
   std::chrono::milliseconds sweep_interval{30000};
   // 非终态任务空闲多久后 abort + remove。

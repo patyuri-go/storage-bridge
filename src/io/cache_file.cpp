@@ -88,7 +88,7 @@ struct FileCache::Impl {
     if (max_bytes) {
       const std::uint64_t limit = *max_bytes;
       if (size > limit || static_cast<std::uint64_t>(len) > limit - size) {
-        return err(ErrorCode::InvalidArgument, "超过缓存文件大小上限",
+        return err(ErrorCode::TooLarge, "超过缓存文件大小上限",
                    "已写入 " + std::to_string(size) + " 字节，本次 " +
                        std::to_string(len) + " 字节，上限 " + std::to_string(limit) + " 字节");
       }

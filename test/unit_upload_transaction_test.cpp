@@ -14,7 +14,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -237,6 +239,49 @@ public:
   int transaction_calls = 0;
 };
 
+// 测试用读取流：可一次吐完数据，也可阻塞到 abort() 才返回错误。
+class FakeReader final : public io::IByteReader {
+public:
+  explicit FakeReader(std::string data, bool blocking = false)
+      : data_(std::move(data)), blocking_(blocking) {}
+
+  Result<std::size_t> read(void* buf, std::size_t len) override {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (blocking_) {
+      cv_.wait(lock, [&] { return aborted_; });
+    }
+    if (aborted_) {
+      return err(ErrorCode::Conflict, "读取已中止");
+    }
+    if (offset_ >= data_.size()) {
+      return 0;
+    }
+    const std::size_t n = std::min(len, data_.size() - offset_);
+    std::memcpy(buf, data_.data() + offset_, n);
+    offset_ += n;
+    return n;
+  }
+
+  void abort() override {
+    std::lock_guard<std::mutex> lock(mu_);
+    aborted_ = true;
+    cv_.notify_all();
+  }
+
+  bool aborted() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return aborted_;
+  }
+
+private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::string data_;
+  std::size_t offset_ = 0;
+  bool blocking_ = false;
+  bool aborted_ = false;
+};
+
 class UnitUploadTransactionTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -330,6 +375,15 @@ protected:
 
   std::string png_bytes() {
     return std::string(reinterpret_cast<const char*>(kPng.data()), kPng.size());
+  }
+
+  Status stream_write(const std::shared_ptr<IUploadTask>& task,
+                      std::shared_ptr<io::IByteReader> reader) {
+    auto future = task->write_from(std::move(reader));
+    if (!future.ok()) {
+      return future.error();
+    }
+    return (*future).get();
   }
 
   fs::path dir_;
@@ -624,6 +678,112 @@ TEST_F(UnitUploadTransactionTest, SweeperKeepsActiveTask) {
   ASSERT_TRUE(id.ok()) << id.error().message;
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   EXPECT_TRUE(manager_->get(*id).ok());
+}
+
+TEST_F(UnitUploadTransactionTest, StreamWriteStoresContentAndCommits) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto reader = std::make_shared<FakeReader>(png_bytes());
+  ASSERT_TRUE(stream_write(task, reader).ok());
+  EXPECT_EQ(task->state(), UploadTaskState::Written);
+
+  auto info = task->mime_info();
+  ASSERT_TRUE(info.ok()) << info.error().message;
+  ASSERT_TRUE(info->has_value());
+  EXPECT_EQ((*info)->mimeType, "image/png");
+
+  auto result = commit_task(task);
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result->action, UploadAction::Uploaded);
+  EXPECT_EQ(result->sha256, kPngSha);
+  EXPECT_EQ(result->size, kPng.size());
+  EXPECT_EQ(source_->objects.at(cat("/", result->entity_id, ".png")),
+            png_bytes());
+}
+
+TEST_F(UnitUploadTransactionTest, StreamWriteEmptyBodyIsRejected) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto reader = std::make_shared<FakeReader>("");
+  expect_error(stream_write(task, reader), ErrorCode::InvalidArgument,
+               "上传内容为空");
+  EXPECT_EQ(task->state(), UploadTaskState::Aborted);
+}
+
+TEST_F(UnitUploadTransactionTest, StreamWriteOverLimitReturnsTooLarge) {
+  auto opts = options();
+  opts.max_bytes = 10;
+  make_manager(opts);
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto reader = std::make_shared<FakeReader>(png_bytes());
+  expect_error(stream_write(task, reader), ErrorCode::TooLarge,
+               "超过缓存文件大小上限");
+  EXPECT_EQ(task->state(), UploadTaskState::Aborted);
+}
+
+TEST_F(UnitUploadTransactionTest, StreamWriteAfterOpenWriterConflicts) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(task->open_writer().ok());
+
+  auto reader = std::make_shared<FakeReader>(png_bytes());
+  expect_error(task->write_from(reader), ErrorCode::Conflict, "打开过写流");
+}
+
+TEST_F(UnitUploadTransactionTest, OpenWriterAfterStreamWriteConflicts) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(stream_write(task, std::make_shared<FakeReader>(png_bytes())).ok());
+
+  expect_error(task->open_writer(), ErrorCode::Conflict, "流方式写入");
+}
+
+TEST_F(UnitUploadTransactionTest, SecondStreamWriteConflicts) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(stream_write(task, std::make_shared<FakeReader>(png_bytes())).ok());
+
+  expect_error(task->write_from(std::make_shared<FakeReader>(png_bytes())),
+               ErrorCode::Conflict, "流方式写入");
+}
+
+TEST_F(UnitUploadTransactionTest, AbortWakesBlockedStreamWrite) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto reader = std::make_shared<FakeReader>("", true);
+  auto future = task->write_from(reader);
+  ASSERT_TRUE(future.ok()) << future.error().message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  ASSERT_TRUE(task->abort().ok());
+  expect_error((*future).get(), ErrorCode::Conflict, "中止");
+  EXPECT_TRUE(reader->aborted());
+}
+
+TEST_F(UnitUploadTransactionTest, ShutdownAbortsBlockedStreamWrite) {
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+
+  auto reader = std::make_shared<FakeReader>("", true);
+  auto future = task->write_from(reader);
+  ASSERT_TRUE(future.ok()) << future.error().message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  manager_->shutdown();
+  expect_error((*future).get(), ErrorCode::Conflict);
+  EXPECT_TRUE(reader->aborted());
 }
 
 } // namespace

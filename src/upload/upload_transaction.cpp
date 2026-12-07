@@ -34,6 +34,8 @@ namespace sb::upload {
 namespace {
 
 constexpr std::size_t kCopyChunk = 256 * 1024;
+// 消费请求体的读块大小；比 QueuedBodyReader 的队列上限（256 KiB）小，留出流水余量。
+constexpr std::size_t kWriteChunk = 64 * 1024;
 // 探测只需要文件头；与 libmagic 封装保持一致。
 constexpr std::size_t kProbeBytes = 64 * 1024;
 
@@ -142,10 +144,12 @@ struct TaskState {
   TaskState(std::shared_ptr<io::ICacheFile> cache_file,
             std::shared_ptr<mime::IMimeDetector> detector,
             std::shared_ptr<storage::IUploadable> upload, std::string storage,
-            IEntityRepository& repo, std::weak_ptr<ThreadPool> pool)
+            IEntityRepository& repo, std::weak_ptr<ThreadPool> commit_pool,
+            std::weak_ptr<ThreadPool> write_pool)
       : cache(std::move(cache_file)), mime_detector(std::move(detector)),
         uploadable(std::move(upload)), storage_id(std::move(storage)),
-        repository(&repo), thread_pool(std::move(pool)) {}
+        repository(&repo), thread_pool(std::move(commit_pool)),
+        write_thread_pool(std::move(write_pool)) {}
 
   std::mutex mu;
   std::shared_ptr<io::ICacheFile> cache;
@@ -156,6 +160,7 @@ struct TaskState {
   std::string storage_id;
   IEntityRepository* repository = nullptr;
   std::weak_ptr<ThreadPool> thread_pool;
+  std::weak_ptr<ThreadPool> write_thread_pool;
 
   Sha256 hasher;
   std::uint64_t size = 0;
@@ -170,6 +175,13 @@ struct TaskState {
   UploadTaskState phase = UploadTaskState::Created;
   std::promise<Result<UploadResult>> promise;
   std::shared_future<Result<UploadResult>> future;
+
+  // 请求体拉取流（write_from 用）
+  std::shared_ptr<io::IByteReader> write_reader;
+  bool write_started = false;
+  bool write_settled = false;
+  std::promise<Status> write_promise;
+  std::shared_future<Status> write_future;
 
   Clock::time_point last_active = Clock::now();
 
@@ -254,6 +266,91 @@ public:
 private:
   std::weak_ptr<TaskState> state_;
 };
+
+// 写 future 只兑现一次；失败时把任务直接作废并清掉缓存。
+void settle_write(const std::shared_ptr<TaskState>& state, Status status) {
+  std::lock_guard<std::mutex> lock(state->mu);
+  if (state->write_settled) {
+    return;
+  }
+  state->write_settled = true;
+  if (!status) {
+    state->terminal = true;
+    state->phase = UploadTaskState::Aborted;
+    state->cache.reset();
+    state->cache_writer.reset();
+    state->writer.reset();
+    state->write_reader.reset();
+  }
+  state->touch();
+  state->write_promise.set_value(std::move(status));
+}
+
+// 写池线程：从 reader 拉取请求体，按 TaskWriter 的节奏落缓存。
+void run_write(std::shared_ptr<TaskState> state) {
+  std::shared_ptr<io::IByteReader> reader;
+  std::shared_ptr<io::IByteWriter> writer;
+  {
+    std::lock_guard<std::mutex> lock(state->mu);
+    if (state->aborted || state->write_settled) {
+      return; // abort() 已经兑现过 future
+    }
+    reader = state->write_reader;
+    writer = state->writer;
+  }
+
+  Status status;
+  bool any = false;
+  if (!reader || !writer) {
+    status = err(ErrorCode::Internal, "上传写流未初始化");
+  } else {
+    std::vector<char> buffer(kWriteChunk);
+    for (;;) {
+      auto got = reader->read(buffer.data(), buffer.size());
+      if (!got) {
+        status = got.error();
+        break;
+      }
+      if (*got == 0) {
+        break;
+      }
+      any = true;
+      std::size_t offset = 0;
+      while (offset < *got) {
+        auto written = writer->write(buffer.data() + offset, *got - offset);
+        if (!written) {
+          status = written.error();
+          break;
+        }
+        if (*written == 0) {
+          status = err(ErrorCode::Io, "缓存写入没有进展");
+          break;
+        }
+        offset += *written;
+      }
+      if (!status) {
+        break;
+      }
+    }
+
+    if (!status) {
+      // 读/写失败，保留原错误
+    } else if (!any) {
+      status = err(ErrorCode::InvalidArgument, "上传内容为空");
+    } else {
+      Status finished = writer->finish();
+      if (!finished) {
+        status = finished.error();
+      }
+    }
+  }
+
+  if (!status && reader) {
+    // 中止时也要把连接排空，否则客户端可能卡在发送端
+    reader->abort();
+  }
+  settle_write(state, std::move(status));
+}
 
 void complete_task(const std::shared_ptr<TaskState>& state, Result<UploadResult> result,
                    bool success) {
@@ -465,22 +562,61 @@ public:
     if (state_->terminal) {
       return err(ErrorCode::Conflict, "上传任务已结束");
     }
+    if (state_->write_started) {
+      return err(ErrorCode::Conflict, "上传任务已经以流方式写入");
+    }
     if (state_->writer) {
       return err(ErrorCode::Conflict, "上传任务已经打开过写流");
     }
-    auto opened = state_->cache->open_writer();
+    Status opened = open_cache_writer_locked();
     if (!opened) {
       return opened.error();
     }
-    auto cache_writer = opened->lock();
-    if (!cache_writer) {
-      return err(ErrorCode::Io, "缓存写流已失效");
-    }
-    state_->cache_writer = std::move(cache_writer);
-    state_->writer = std::make_shared<TaskWriter>(state_);
-    state_->phase = UploadTaskState::Writing;
-    state_->touch();
     return std::weak_ptr<io::IByteWriter>(state_->writer);
+  }
+
+  Result<UploadWriteFuture> write_from(std::shared_ptr<io::IByteReader> reader) override {
+    if (!reader) {
+      return err(ErrorCode::InvalidArgument, "读取流不能为空");
+    }
+
+    std::unique_lock<std::mutex> lock(state_->mu);
+    if (state_->aborted) {
+      return err(ErrorCode::Conflict, "上传任务已中止");
+    }
+    if (state_->terminal) {
+      return err(ErrorCode::Conflict, "上传任务已结束");
+    }
+    if (state_->write_started) {
+      return err(ErrorCode::Conflict, "上传任务已经以流方式写入");
+    }
+    if (state_->writer) {
+      return err(ErrorCode::Conflict, "上传任务已经打开过写流");
+    }
+    auto pool = state_->write_thread_pool.lock();
+    if (!pool) {
+      state_->terminal = true;
+      state_->phase = UploadTaskState::Failed;
+      state_->cache.reset();
+      state_->cache_writer.reset();
+      return err(ErrorCode::Internal, "上传写线程池已停止");
+    }
+
+    Status opened = open_cache_writer_locked();
+    if (!opened) {
+      return opened.error();
+    }
+    state_->write_started = true;
+    state_->write_reader = std::move(reader);
+    state_->write_future = state_->write_promise.get_future().share();
+    auto future = state_->write_future;
+    auto state = state_;
+    lock.unlock();
+
+    if (!pool->submit([state] { run_write(state); })) {
+      settle_write(state, err(ErrorCode::Internal, "上传写线程池已停止"));
+    }
+    return future;
   }
 
   Result<std::optional<mime::MimeInfo>> mime_info() override {
@@ -556,20 +692,32 @@ public:
   }
 
   Status abort() override {
-    std::lock_guard<std::mutex> lock(state_->mu);
-    if (state_->terminal) {
-      return {};
+    std::shared_ptr<io::IByteReader> reader;
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      if (state_->terminal) {
+        return {};
+      }
+      if (state_->commit_started) {
+        return err(ErrorCode::Conflict, "提交已开始，不能中止");
+      }
+      state_->aborted = true;
+      state_->terminal = true;
+      state_->phase = UploadTaskState::Aborted;
+      state_->cache.reset();
+      state_->cache_writer.reset();
+      state_->writer.reset();
+      reader = std::move(state_->write_reader);
+      state_->touch();
+      if (state_->write_started && !state_->write_settled) {
+        state_->write_settled = true;
+        state_->write_promise.set_value(err(ErrorCode::Conflict, "上传任务已中止"));
+      }
     }
-    if (state_->commit_started) {
-      return err(ErrorCode::Conflict, "提交已开始，不能中止");
+    // 唤醒可能阻塞在 read() 里的写线程；不能持锁调用（会 resume 连接）
+    if (reader) {
+      reader->abort();
     }
-    state_->aborted = true;
-    state_->terminal = true;
-    state_->phase = UploadTaskState::Aborted;
-    state_->cache.reset();
-    state_->cache_writer.reset();
-    state_->writer.reset();
-    state_->touch();
     return {};
   }
 
@@ -589,6 +737,23 @@ public:
   }
 
 private:
+  // 调用方必须持有 state_->mu
+  Status open_cache_writer_locked() {
+    auto opened = state_->cache->open_writer();
+    if (!opened) {
+      return opened.error();
+    }
+    auto cache_writer = opened->lock();
+    if (!cache_writer) {
+      return err(ErrorCode::Io, "缓存写流已失效");
+    }
+    state_->cache_writer = std::move(cache_writer);
+    state_->writer = std::make_shared<TaskWriter>(state_);
+    state_->phase = UploadTaskState::Writing;
+    state_->touch();
+    return {};
+  }
+
   std::shared_ptr<TaskState> state_;
 };
 
@@ -598,23 +763,13 @@ public:
                         std::shared_ptr<mime::IMimeDetector> detector,
                         UploadTransactionOptions options)
       : pool_(std::make_shared<ThreadPool>(options.threads)),
+        write_pool_(std::make_shared<ThreadPool>(options.write_threads)),
         registry_(registry), repository_(repository),
         detector_(std::move(detector)), options_(std::move(options)) {
     sweeper_ = std::thread([this] { sweep_loop(); });
   }
 
-  ~FileUploadTransaction() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stopping_ = true;
-    }
-    cv_.notify_all();
-    if (sweeper_.joinable()) {
-      sweeper_.join();
-    }
-    std::lock_guard<std::mutex> lock(mu_);
-    tasks_.clear();
-  }
+  ~FileUploadTransaction() override { shutdown(); }
 
   Result<std::string> create(const UploadRequest& request) override {
     if (!is_uuid(request.storage_id)) {
@@ -640,11 +795,15 @@ public:
 
     auto state = std::make_shared<TaskState>(std::move(cache), detector_,
                                              std::move(uploadable),
-                                             request.storage_id, repository_, pool_);
+                                             request.storage_id, repository_, pool_,
+                                             write_pool_);
 
     std::string task_id;
     {
       std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        return err(ErrorCode::Internal, "上传服务已关闭");
+      }
       do {
         task_id = random_hex(16);
       } while (tasks_.find(task_id) != tasks_.end());
@@ -677,6 +836,30 @@ public:
     return {};
   }
 
+  void shutdown() override {
+    std::vector<std::shared_ptr<FileUploadTask>> tasks;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        return;
+      }
+      stopping_ = true;
+      for (const auto& [id, task] : tasks_) {
+        tasks.push_back(task);
+      }
+    }
+    cv_.notify_all();
+    if (sweeper_.joinable()) {
+      sweeper_.join();
+    }
+    // 先中止任务：唤醒阻塞在 read() 里的写线程，池才能顺利 join
+    for (const auto& task : tasks) {
+      (void)task->abort();
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    tasks_.clear();
+  }
+
 private:
   void sweep_loop() {
     std::unique_lock<std::mutex> lock(mu_);
@@ -707,6 +890,7 @@ private:
   }
 
   std::shared_ptr<ThreadPool> pool_;
+  std::shared_ptr<ThreadPool> write_pool_;
   StorageRegistry& registry_;
   IEntityRepository& repository_;
   std::shared_ptr<mime::IMimeDetector> detector_;

@@ -1,5 +1,6 @@
 #include "web/controllers/upload_controller.hpp"
 
+#include "drogon-patch/queued_body_reader.hpp"
 #include "io/byte_io.hpp"
 #include "upload/upload_transaction.hpp"
 #include "util.hpp"
@@ -13,7 +14,6 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -21,10 +21,6 @@
 namespace sb::web {
 
 namespace {
-
-drogon::HttpResponsePtr make_error_response(const Error& e) {
-  return error_response(e);
-}
 
 // NotSupported 对上传接口表示「不是允许的图片」，映射成 415。
 drogon::HttpResponsePtr commit_error_response(const Error& e) {
@@ -36,20 +32,6 @@ drogon::HttpResponsePtr commit_error_response(const Error& e) {
   return error_response(e);
 }
 
-drogon::HttpResponsePtr too_large_response(std::uint64_t limit) {
-  Json::Value body(Json::objectValue);
-  Json::Value e(Json::objectValue);
-  e["code"] = to_string(ErrorCode::InvalidArgument);
-  e["message"] = "上传内容超过大小上限";
-  e["detail"] = cat("上限 ", std::to_string(limit), " 字节");
-  body["error"] = e;
-  return json_response(drogon::k413RequestEntityTooLarge, body);
-}
-
-drogon::HttpResponsePtr empty_body_response() {
-  return error_response(err(ErrorCode::InvalidArgument, "上传内容为空"));
-}
-
 Json::Value upload_result_json(const upload::UploadResult& r) {
   Json::Value body(Json::objectValue);
   body["action"] =
@@ -59,18 +41,6 @@ Json::Value upload_result_json(const upload::UploadResult& r) {
   body["size"] = static_cast<Json::UInt64>(r.size);
   return body;
 }
-
-// 一次 PUT 的共享状态；onStreamData / onStreamFinish 都在 Drogon IO 线程执行。
-struct WriteState {
-  std::shared_ptr<upload::IUploadTask> task;
-  std::shared_ptr<io::IByteWriter> writer;
-  HttpCallback callback;
-  std::uint64_t received = 0;
-  std::uint64_t limit = 0;
-  bool too_large = false;
-  std::optional<Error> first_error;
-  bool done = false;
-};
 
 } // namespace
 
@@ -120,101 +90,50 @@ void UploadController::write(const drogon::HttpRequestPtr& req,
     callback(error_response(task_result.error()));
     return;
   }
-
-  auto state = std::make_shared<WriteState>();
-  state->task = std::move(*task_result);
-  state->callback = std::move(callback);
-  state->limit = ctx.max_upload_bytes;
+  auto task = std::move(*task_result);
 
   // 声明长度已经超限：不必读取请求体。
-  const std::uint64_t declared = static_cast<std::uint64_t>(req->realContentLength());
-  if (declared > state->limit) {
-    (void)state->task->abort();
-    state->callback(too_large_response(state->limit));
+  // chunked 请求 realContentLength() 为 -1，交给缓存层的上限判定。
+  const auto declared_length = req->realContentLength();
+  if (declared_length >= 0 &&
+      static_cast<std::uint64_t>(declared_length) > ctx.max_upload_bytes) {
+    (void)task->abort();
+    callback(error_response(err(ErrorCode::TooLarge, "上传内容超过大小上限",
+                                cat("上限 ", std::to_string(ctx.max_upload_bytes),
+                                    " 字节"))));
     return;
   }
 
-  auto opened = state->task->open_writer();
-  if (!opened) {
-    state->callback(make_error_response(opened.error()));
+  // Drogon 只负责把请求体推进队列；写磁盘在管理器自己的线程池里做。
+  auto body = std::make_shared<QueuedBodyReader>(stream);
+  auto write_result = task->write_from(body);
+  if (!write_result) {
+    callback(error_response(write_result.error()));
     return;
   }
-  state->writer = opened->lock();
-  if (!state->writer) {
-    state->callback(
-        error_response(err(ErrorCode::Io, "缓存写流已失效")));
-    return;
-  }
+  stream->setStreamReader(body->make_reader());
 
-  auto on_data = [state](const char* data, std::size_t length) {
-    if (state->done || state->too_large || state->first_error) {
-      return;
-    }
-    if (length == 0) {
-      return;
-    }
-    if (state->received + static_cast<std::uint64_t>(length) > state->limit) {
-      state->too_large = true;
-      return;
-    }
-    std::size_t offset = 0;
-    while (offset < length) {
-      auto written = state->writer->write(data + offset, length - offset);
-      if (!written) {
-        state->first_error = written.error();
-        return;
+  // 写池线程拉取请求体；这里用独立线程等结果，避免阻塞 IO 线程。
+  upload::UploadWriteFuture future = std::move(*write_result);
+  HttpCallback respond = std::move(callback);
+  std::thread([future = std::move(future), respond = std::move(respond)]() mutable {
+    drogon::HttpResponsePtr resp;
+    try {
+      Status written = future.get();
+      if (written) {
+        resp = drogon::HttpResponse::newHttpResponse();
+        resp->setStatusCode(drogon::k204NoContent);
+      } else {
+        resp = error_response(written.error());
       }
-      if (*written == 0) {
-        state->first_error = err(ErrorCode::Io, "缓存写入没有进展");
-        return;
-      }
-      offset += *written;
-      state->received += *written;
+    } catch (const std::exception& e) {
+      resp = error_response(err(ErrorCode::Internal, "上传写流异常", e.what()));
+    } catch (...) {
+      resp = error_response(err(ErrorCode::Internal, "上传写流异常"));
     }
-  };
-
-  auto on_finish = [state](std::exception_ptr ex) {
-    if (state->done) {
-      return;
-    }
-    state->done = true;
-
-    if (ex) {
-      (void)state->task->abort();
-      state->callback(
-          error_response(err(ErrorCode::InvalidArgument, "上传流出错")));
-      return;
-    }
-    if (state->too_large) {
-      (void)state->task->abort();
-      state->callback(too_large_response(state->limit));
-      return;
-    }
-    if (state->first_error) {
-      (void)state->task->abort();
-      state->callback(make_error_response(*state->first_error));
-      return;
-    }
-    if (state->received == 0) {
-      (void)state->task->abort();
-      state->callback(empty_body_response());
-      return;
-    }
-
-    Status finished = state->writer->finish();
-    if (!finished) {
-      (void)state->task->abort();
-      state->callback(make_error_response(finished.error()));
-      return;
-    }
-
-    auto resp = drogon::HttpResponse::newHttpResponse();
-    resp->setStatusCode(drogon::k204NoContent);
-    state->callback(resp);
-  };
-
-  stream->setStreamReader(
-      drogon::RequestStreamReader::newReader(std::move(on_data), std::move(on_finish)));
+    drogon::app().getLoop()->queueInLoop(
+        [respond = std::move(respond), resp]() { respond(resp); });
+  }).detach();
 }
 
 void UploadController::commit(const drogon::HttpRequestPtr& req,

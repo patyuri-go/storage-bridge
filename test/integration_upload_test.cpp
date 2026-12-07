@@ -68,7 +68,7 @@ TEST_F(IntegrationUploadTest, CreateReturnsTaskAndUrls) {
   EXPECT_EQ(task_id.size(), 32u);
   EXPECT_EQ(body["upload_url"].asString(), "/api/uploads/" + task_id + "/content");
   EXPECT_EQ(body["commit_url"].asString(), "/api/uploads/" + task_id + "/commit");
-  EXPECT_EQ(body["max_upload_bytes"].asUInt64(), 64u * 1024u);
+  EXPECT_EQ(body["max_upload_bytes"].asUInt64(), 2u * 1024u * 1024u);
 }
 
 TEST_F(IntegrationUploadTest, CreateRejectsInvalidStorageId) {
@@ -135,7 +135,18 @@ TEST_F(IntegrationUploadTest, EmptyBodyReturnsBadRequest) {
 
 TEST_F(IntegrationUploadTest, OversizedBodyIsRejected) {
   const std::string task_id = create_task();
-  EXPECT_EQ(upload(task_id, std::string(64 * 1024 + 1, 'x')).status, 413);
+  EXPECT_EQ(upload(task_id, std::string(2 * 1024 * 1024 + 1, 'x')).status, 413);
+}
+
+TEST_F(IntegrationUploadTest, LargeBodyStreamsThroughBackpressure) {
+  const std::string task_id = create_task();
+  std::string body = png();
+  body.resize(1024 * 1024, '\0');
+  ASSERT_EQ(upload(task_id, body).status, 204);
+
+  const HttpResponse committed = commit(task_id);
+  ASSERT_EQ(committed.status, 200) << committed.body;
+  EXPECT_EQ(parse_json(committed.body)["size"].asUInt64(), body.size());
 }
 
 TEST_F(IntegrationUploadTest, NonImageCommitReturnsUnsupportedMediaType) {

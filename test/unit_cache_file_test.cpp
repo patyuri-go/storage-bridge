@@ -161,7 +161,7 @@ TEST_F(UnitCacheFileTest, RejectsOverLimitChunkWithoutWritingIt) {
   ASSERT_NE(writer, nullptr);
 
   ASSERT_TRUE(writer->write("abc", 3).ok());
-  expect_error(writer->write("de", 2), ErrorCode::InvalidArgument, "超过缓存文件大小上限");
+  expect_error(writer->write("de", 2), ErrorCode::TooLarge, "超过缓存文件大小上限");
   EXPECT_EQ(cache->size(), 3u);
 
   ASSERT_TRUE(writer->finish().ok());
@@ -180,7 +180,7 @@ TEST_F(UnitCacheFileTest, ZeroMaxBytesAllowsOnlyEmptyFile) {
   auto writer = opened->lock();
   ASSERT_NE(writer, nullptr);
 
-  expect_error(writer->write("x", 1), ErrorCode::InvalidArgument, "超过缓存文件大小上限");
+  expect_error(writer->write("x", 1), ErrorCode::TooLarge, "超过缓存文件大小上限");
   EXPECT_EQ(cache->size(), 0u);
   ASSERT_TRUE(writer->finish().ok());
 

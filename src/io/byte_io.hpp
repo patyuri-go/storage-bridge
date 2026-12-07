@@ -13,6 +13,10 @@ class IByteReader {
 public:
   virtual ~IByteReader() = default;
   virtual Result<std::size_t> read(void* buf, std::size_t len) = 0;
+
+  // 放弃剩余数据并唤醒可能阻塞在 read() 里的线程（幂等、可从任意线程调用）。
+  // 中止后 read() 应返回错误；不支持中止的实现保持默认空实现。
+  virtual void abort() {}
 };
 
 // 通用同步字节输出。只描述“按顺序写字节”，不绑定具体存储实现。

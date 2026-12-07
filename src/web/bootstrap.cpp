@@ -218,11 +218,16 @@ Status serve(const ServerOptions& opts, std::shared_ptr<DbPool> db, JobWorker& j
     callback(error_response(err(ErrorCode::Internal, "请求处理异常", e.what())));
   });
 
-  // 关闭：只做「丢弃队列 + 置取消标记 + 退出事件循环」，join 留给 main
+  // 关闭：先中止上传（唤醒阻塞在请求体读取上的写线程），再丢弃扫描队列并退出事件循环；
+  // join 留给 main / 各组件析构。
   auto on_signal = []() {
-    LOG_INFO << "signal received, cancelling scan queue";
-    if (AppContext::instance().jobs != nullptr) {
-      AppContext::instance().jobs->cancel();
+    LOG_INFO << "signal received, shutting down uploads and cancelling scan queue";
+    auto& ctx = AppContext::instance();
+    if (ctx.uploads) {
+      ctx.uploads->shutdown();
+    }
+    if (ctx.jobs != nullptr) {
+      ctx.jobs->cancel();
     }
     drogon::app().quit();
   };

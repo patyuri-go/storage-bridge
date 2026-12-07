@@ -12,6 +12,8 @@ const char* to_string(ErrorCode code) noexcept {
     return "not_found";
   case ErrorCode::Busy:
     return "busy";
+  case ErrorCode::TooLarge:
+    return "too_large";
   case ErrorCode::Conflict:
     return "conflict";
   case ErrorCode::Auth:

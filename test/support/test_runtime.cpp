@@ -181,7 +181,7 @@ Status TestRuntime::start() {
   opts.port = port_;
   opts.web_root = std::string(SB_SOURCE_DIR) + "/web";
   opts.install_signal_handlers = false;
-  opts.max_upload_bytes = 64 * 1024;
+  opts.max_upload_bytes = 2 * 1024 * 1024;
 
   cache_dir_ = fs::temp_directory_path() /
                ("sb_test_upload_cache_" + std::to_string(::getpid()));
