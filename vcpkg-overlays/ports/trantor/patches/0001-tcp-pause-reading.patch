@@ -1,0 +1,74 @@
+diff --git a/trantor/net/TcpConnection.h b/trantor/net/TcpConnection.h
+index 65e3015..92c3eb4 100644
+--- a/trantor/net/TcpConnection.h
++++ b/trantor/net/TcpConnection.h
+@@ -267,6 +267,22 @@ class TRANTOR_EXPORT TcpConnection
+      */
+     virtual MsgBuffer *getRecvBuffer() = 0;
+ 
++    /**
++     * @brief Pause reading from the socket for this connection.
++     *
++     * Data already received is kept in the receive buffer. This call is
++     * thread-safe and never blocks the calling thread.
++     */
++    virtual void pauseReading() = 0;
++
++    /**
++     * @brief Resume reading from the socket for this connection.
++     *
++     * This call is thread-safe and never blocks the calling thread. It is a
++     * no-op if the connection is closed or reading is already enabled.
++     */
++    virtual void resumeReading() = 0;
++
+     /**
+      * @brief Get peer certificate (if any).
+      *
+diff --git a/trantor/net/inner/TcpConnectionImpl.cc b/trantor/net/inner/TcpConnectionImpl.cc
+index 81132d1..1b1981a 100644
+--- a/trantor/net/inner/TcpConnectionImpl.cc
++++ b/trantor/net/inner/TcpConnectionImpl.cc
+@@ -192,6 +192,28 @@ void TcpConnectionImpl::readCallback()
+         }
+     }
+ }
++void TcpConnectionImpl::pauseReading()
++{
++    auto thisPtr = shared_from_this();
++    loop_->runInLoop([thisPtr]() {
++        if (thisPtr->connected() && thisPtr->ioChannelPtr_)
++        {
++            thisPtr->ioChannelPtr_->disableReading();
++        }
++    });
++}
++
++void TcpConnectionImpl::resumeReading()
++{
++    auto thisPtr = shared_from_this();
++    loop_->runInLoop([thisPtr]() {
++        if (thisPtr->connected() && thisPtr->ioChannelPtr_)
++        {
++            thisPtr->ioChannelPtr_->enableReading();
++        }
++    });
++}
++
+ void TcpConnectionImpl::extendLife()
+ {
+     if (idleTimeout_ > 0)
+diff --git a/trantor/net/inner/TcpConnectionImpl.h b/trantor/net/inner/TcpConnectionImpl.h
+index 5c76381..858d115 100644
+--- a/trantor/net/inner/TcpConnectionImpl.h
++++ b/trantor/net/inner/TcpConnectionImpl.h
+@@ -105,6 +105,9 @@ class TcpConnectionImpl : public TcpConnection,
+         return status_ == ConnStatus::Disconnected;
+     }
+ 
++    void pauseReading() override;
++    void resumeReading() override;
++
+     // virtual MsgBuffer* getSendBuffer() override{ return  &writeBuffer_;}
+     // virtual MsgBuffer *getRecvBuffer() override
+     // {

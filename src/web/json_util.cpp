@@ -22,6 +22,8 @@ drogon::HttpStatusCode status_for(ErrorCode code) {
     return drogon::k429TooManyRequests;
   case ErrorCode::NotSupported:
     return drogon::k501NotImplemented;
+  case ErrorCode::Disconnected:
+    return drogon::k400BadRequest;
   case ErrorCode::Config:
   case ErrorCode::Network:
   case ErrorCode::Storage:

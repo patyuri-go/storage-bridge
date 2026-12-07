@@ -23,6 +23,7 @@ enum class ErrorCode {
   Busy,            // 资源暂时不足，可重试（如任务队列已满）
   NotSupported,    // 源类型不支持该能力
   Internal,        // 其它未分类
+  Disconnected,    // 客户端连接已断开
 };
 
 const char* to_string(ErrorCode code) noexcept;

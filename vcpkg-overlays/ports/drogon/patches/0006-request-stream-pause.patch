@@ -1,0 +1,368 @@
+diff --git a/lib/inc/drogon/RequestStream.h b/lib/inc/drogon/RequestStream.h
+index 8c00fe8..c1f9237 100644
+--- a/lib/inc/drogon/RequestStream.h
++++ b/lib/inc/drogon/RequestStream.h
+@@ -38,6 +38,24 @@ class DROGON_EXPORT RequestStream
+   public:
+     virtual ~RequestStream() = default;
+     virtual void setStreamReader(RequestStreamReaderPtr reader) = 0;
++
++    /**
++     * @brief Pause receiving the request body from this connection.
++     *
++     * Data that has already been read is kept and will be delivered after
++     * resume(). This method is thread-safe and never blocks the calling
++     * thread. It is a no-op if the stream is not open or the connection is
++     * already closed.
++     */
++    virtual void pause() = 0;
++
++    /**
++     * @brief Resume receiving the request body from this connection.
++     *
++     * This method is thread-safe and never blocks the calling thread. It is a
++     * no-op if the stream is not paused.
++     */
++    virtual void resume() = 0;
+ };
+ 
+ using RequestStreamPtr = std::shared_ptr<RequestStream>;
+diff --git a/lib/src/HttpRequestImpl.cc b/lib/src/HttpRequestImpl.cc
+index fb62d14..9443241 100644
+--- a/lib/src/HttpRequestImpl.cc
++++ b/lib/src/HttpRequestImpl.cc
+@@ -630,6 +630,7 @@ void HttpRequestImpl::swap(HttpRequestImpl &that) noexcept
+     swap(routingParams_, that.routingParams_);
+     // stream
+     swap(streamStatus_, that.streamStatus_);
++    swap(streamPaused_, that.streamPaused_);
+     swap(streamReaderPtr_, that.streamReaderPtr_);
+     swap(streamFinishCb_, that.streamFinishCb_);
+     swap(streamExceptionPtr_, that.streamExceptionPtr_);
+@@ -829,16 +830,33 @@ void HttpRequestImpl::reserveBodySize(size_t length)
+     }
+ }
+ 
+-void HttpRequestImpl::appendToBody(const char *data, size_t length)
++size_t HttpRequestImpl::appendToBody(const char *data, size_t length)
+ {
+     assert(loop_->isInLoopThread());
+-    realContentLength_ += length;
+     if (streamReaderPtr_)
+     {
+         assert(streamStatus_ == ReqStreamStatus::Open);
+-        streamReaderPtr_->onStreamData(data, length);
++        // Deliver the body in bounded slices so that a reader can pause the
++        // connection without requiring the whole buffer to be handed over
++        // first. `onStreamData` may call pause() synchronously.
++        static constexpr size_t kSliceSize = 16 * 1024;
++        size_t consumed = 0;
++        while (consumed < length)
++        {
++            const size_t n = std::min(length - consumed, kSliceSize);
++            streamReaderPtr_->onStreamData(data + consumed, n);
++            consumed += n;
++            if (streamPaused_)
++            {
++                break;
++            }
++        }
++        realContentLength_ += consumed;
++        return consumed;
+     }
+-    else if (cacheFilePtr_)
++
++    realContentLength_ += length;
++    if (cacheFilePtr_)
+     {
+         cacheFilePtr_->append(data, length);
+     }
+@@ -857,6 +875,7 @@ void HttpRequestImpl::appendToBody(const char *data, size_t length)
+             content_.clear();
+         }
+     }
++    return length;
+ }
+ 
+ void HttpRequestImpl::createTmpFile()
+@@ -1125,6 +1144,16 @@ void HttpRequestImpl::streamFinish()
+     assert(loop_->isInLoopThread());
+     assert(streamStatus_ == ReqStreamStatus::Open);
+     streamStatus_ = ReqStreamStatus::Finish;
++    // The body is complete; a backpressure pause is no longer needed and must
++    // not keep the connection from serving further (pipelined) requests.
++    if (streamPaused_)
++    {
++        streamPaused_ = false;
++        if (auto conn = connPtr_.lock(); conn && conn->connected())
++        {
++            conn->resumeReading();
++        }
++    }
+     if (streamFinishCb_)
+     {
+         auto cb = std::move(streamFinishCb_);
+@@ -1146,6 +1175,7 @@ void HttpRequestImpl::streamError(std::exception_ptr ex)
+     assert(loop_->isInLoopThread());
+     assert(streamStatus_ == ReqStreamStatus::Open);
+     streamStatus_ = ReqStreamStatus::Error;
++    streamPaused_ = false;
+     if (streamReaderPtr_)
+     {
+         streamReaderPtr_->onStreamFinish(std::move(ex));
+diff --git a/lib/src/HttpRequestImpl.h b/lib/src/HttpRequestImpl.h
+index 1b397b7..5fc636a 100644
+--- a/lib/src/HttpRequestImpl.h
++++ b/lib/src/HttpRequestImpl.h
+@@ -101,6 +101,7 @@ class HttpRequestImpl : public HttpRequest
+         routingParams_.clear();
+         // stream
+         streamStatus_ = ReqStreamStatus::None;
++        streamPaused_ = false;
+         streamReaderPtr_.reset();
+         streamFinishCb_ = nullptr;
+         streamExceptionPtr_ = nullptr;
+@@ -270,7 +271,7 @@ class HttpRequestImpl : public HttpRequest
+         return content_.length();
+     }
+ 
+-    void appendToBody(const char *data, size_t length);
++    size_t appendToBody(const char *data, size_t length);
+ 
+     void reserveBodySize(size_t length);
+ 
+@@ -635,6 +636,21 @@ class HttpRequestImpl : public HttpRequest
+         return streamStatus_ > ReqStreamStatus::None;
+     }
+ 
++    bool isStreamPaused() const
++    {
++        return streamPaused_;
++    }
++
++    void setStreamPaused(bool paused)
++    {
++        streamPaused_ = paused;
++    }
++
++    bool hasStreamReader() const
++    {
++        return streamReaderPtr_ != nullptr;
++    }
++
+     void streamStart();
+     void streamFinish();
+     void streamError(std::exception_ptr ex);
+@@ -756,6 +772,7 @@ class HttpRequestImpl : public HttpRequest
+     std::vector<std::string> routingParams_;
+ 
+     ReqStreamStatus streamStatus_{ReqStreamStatus::None};
++    bool streamPaused_{false};
+     std::function<void()> streamFinishCb_;
+     RequestStreamReaderPtr streamReaderPtr_;
+     std::exception_ptr streamExceptionPtr_;
+diff --git a/lib/src/HttpRequestParser.cc b/lib/src/HttpRequestParser.cc
+index ab38bcc..8d27df5 100644
+--- a/lib/src/HttpRequestParser.cc
++++ b/lib/src/HttpRequestParser.cc
+@@ -146,6 +146,12 @@ int HttpRequestParser::parseRequest(MsgBuffer *buf)
+ {
+     while (true)
+     {
++        // A paused stream must not consume any buffered bytes. The bytes stay
++        // in the connection's receive buffer and are parsed after resume().
++        if (request_->isStreamPaused())
++        {
++            return 0;
++        }
+         switch (status_)
+         {
+             case (HttpRequestParseStatus::kExpectMethod):
+@@ -347,9 +353,14 @@ int HttpRequestParser::parseRequest(MsgBuffer *buf)
+                         : buf->readableBytes();
+                 if (bytesToConsume)
+                 {
+-                    request_->appendToBody(buf->peek(), bytesToConsume);
+-                    buf->retrieve(bytesToConsume);
+-                    remainContentLength_ -= bytesToConsume;
++                    const size_t consumed =
++                        request_->appendToBody(buf->peek(), bytesToConsume);
++                    buf->retrieve(consumed);
++                    remainContentLength_ -= consumed;
++                    if (request_->isStreamPaused())
++                    {
++                        return 0;
++                    }
+                 }
+ 
+                 if (remainContentLength_ == 0)
+@@ -412,20 +423,58 @@ int HttpRequestParser::parseRequest(MsgBuffer *buf)
+             }
+             case HttpRequestParseStatus::kExpectChunkBody:
+             {
+-                if (buf->readableBytes() < (currentChunkLength_ + CRLF_LEN))
++                if (!request_->hasStreamReader())
++                {
++                    if (buf->readableBytes() <
++                        (currentChunkLength_ + CRLF_LEN))
++                    {
++                        return 0;
++                    }
++                    if (*(buf->peek() + currentChunkLength_) != '\r' ||
++                        *(buf->peek() + currentChunkLength_ + 1) != '\n')
++                    {
++                        // error!
++                        return -k400BadRequest;
++                    }
++                    request_->appendToBody(buf->peek(), currentChunkLength_);
++                    buf->retrieve(currentChunkLength_ + CRLF_LEN);
++                    remainContentLength_ += currentChunkLength_;
++                    currentChunkLength_ = 0;
++                    status_ = HttpRequestParseStatus::kExpectChunkLen;
++                    continue;
++                }
++
++                // Streaming: deliver the chunk body as it arrives, so pause()
++                // can stop mid-chunk. appendToBody() may consume less than
++                // requested when the reader pauses.
++                if (currentChunkLength_ > 0)
++                {
++                    const size_t bytesToConsume =
++                        std::min(currentChunkLength_, buf->readableBytes());
++                    if (bytesToConsume > 0)
++                    {
++                        const size_t consumed =
++                            request_->appendToBody(buf->peek(),
++                                                   bytesToConsume);
++                        buf->retrieve(consumed);
++                        currentChunkLength_ -= consumed;
++                        remainContentLength_ += consumed;
++                    }
++                    if (currentChunkLength_ > 0)
++                    {
++                        return 0;
++                    }
++                }
++                if (buf->readableBytes() < CRLF_LEN)
+                 {
+                     return 0;
+                 }
+-                if (*(buf->peek() + currentChunkLength_) != '\r' ||
+-                    *(buf->peek() + currentChunkLength_ + 1) != '\n')
++                if (*(buf->peek()) != '\r' || *(buf->peek() + 1) != '\n')
+                 {
+                     // error!
+                     return -k400BadRequest;
+                 }
+-                request_->appendToBody(buf->peek(), currentChunkLength_);
+-                buf->retrieve(currentChunkLength_ + CRLF_LEN);
+-                remainContentLength_ += currentChunkLength_;
+-                currentChunkLength_ = 0;
++                buf->retrieve(CRLF_LEN);
+                 status_ = HttpRequestParseStatus::kExpectChunkLen;
+                 continue;
+             }
+diff --git a/lib/src/HttpServer.cc b/lib/src/HttpServer.cc
+index e299094..a01a334 100644
+--- a/lib/src/HttpServer.cc
++++ b/lib/src/HttpServer.cc
+@@ -248,6 +248,14 @@ void HttpServer::onMessage(const TcpConnectionPtr &conn, MsgBuffer *buf)
+         onRequests(conn, requests, requestParser);
+         requests.clear();
+     }
++
++    // The handler may have paused the request stream (e.g. the consumer is
++    // slower than the network). Stop reading from this connection until the
++    // stream is resumed. Already buffered bytes are kept for the resume path.
++    if (requestParser->requestImpl()->isStreamPaused())
++    {
++        conn->pauseReading();
++    }
+ }
+ 
+ struct CallbackParamPack
+diff --git a/lib/src/HttpServer.h b/lib/src/HttpServer.h
+index a742c33..bf4cdd6 100644
+--- a/lib/src/HttpServer.h
++++ b/lib/src/HttpServer.h
+@@ -77,6 +77,7 @@ class HttpServer : trantor::NonCopyable
+ 
+   private:
+     friend class HttpInternalForwardHelper;
++    friend class RequestStreamImpl;
+ 
+     static void onConnection(const trantor::TcpConnectionPtr &conn);
+     static void onMessage(const trantor::TcpConnectionPtr &,
+diff --git a/lib/src/RequestStream.cc b/lib/src/RequestStream.cc
+index 7a6afbc..3163c15 100644
+--- a/lib/src/RequestStream.cc
++++ b/lib/src/RequestStream.cc
+@@ -14,6 +14,7 @@
+ 
+ #include "MultipartStreamParser.h"
+ #include "HttpRequestImpl.h"
++#include "HttpServer.h"
+ 
+ #include <drogon/RequestStream.h>
+ #include <variant>
+@@ -54,6 +55,60 @@ class RequestStreamImpl : public RequestStream
+         }
+     }
+ 
++    void pause() override
++    {
++        auto req = weakReq_.lock();
++        if (!req)
++        {
++            return;
++        }
++        req->getLoop()->runInLoop([req]() {
++            if (req->streamStatus() != ReqStreamStatus::Open ||
++                req->isStreamPaused())
++            {
++                return;
++            }
++            req->setStreamPaused(true);
++            auto conn = req->getConnectionPtr().lock();
++            if (conn && conn->connected())
++            {
++                conn->pauseReading();
++            }
++        });
++    }
++
++    void resume() override
++    {
++        auto req = weakReq_.lock();
++        if (!req)
++        {
++            return;
++        }
++        // queueInLoop() also defers the call when invoked from the IO thread,
++        // which avoids re-entering the parser (and the caller's callbacks)
++        // while the caller may still hold its own locks.
++        req->getLoop()->queueInLoop([req]() {
++            if (!req->isStreamPaused())
++            {
++                return;
++            }
++            req->setStreamPaused(false);
++            auto conn = req->getConnectionPtr().lock();
++            if (!conn || !conn->connected())
++            {
++                return;
++            }
++            conn->resumeReading();
++            auto *buf = conn->getRecvBuffer();
++            if (buf != nullptr && buf->readableBytes() > 0)
++            {
++                // Re-drive the parser for bytes that were read from the socket
++                // before the connection was paused.
++                HttpServer::onMessage(conn, buf);
++            }
++        });
++    }
++
+     void setHandlerInLoop(const HttpRequestImplPtr &req,
+                           RequestStreamReaderPtr reader)
+     {

@@ -43,6 +43,7 @@ add_library(storage_bridge_core STATIC
   src/mime/mime_detector.cpp
   src/upload/mime.cpp
   src/upload/upload_transaction.cpp
+  src/drogon-patch/queued_body_reader.cpp
   src/storage/adapters.cpp
   src/storage/webdav/config.cpp
   src/storage/webdav/factory.cpp

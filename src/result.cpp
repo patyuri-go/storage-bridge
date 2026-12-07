@@ -28,6 +28,8 @@ const char* to_string(ErrorCode code) noexcept {
     return "not_supported";
   case ErrorCode::Internal:
     return "internal";
+  case ErrorCode::Disconnected:
+    return "disconnected";
   }
   return "unknown";
 }
