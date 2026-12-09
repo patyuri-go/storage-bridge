@@ -26,6 +26,8 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <trantor/utils/Logger.h>
+
 #include <utility>
 #include <vector>
 
@@ -168,6 +170,7 @@ struct TaskState {
   std::shared_ptr<TaskWriter> writer;
   std::shared_ptr<mime::IMimeDetector> mime_detector;
   std::shared_ptr<storage::IUploadable> uploadable;
+  std::string task_id;
   std::string storage_id;
   IEntityRepository* repository = nullptr;
   std::weak_ptr<ThreadPool> thread_pool;
@@ -195,6 +198,9 @@ struct TaskState {
   std::promise<Status> write_promise;
   std::shared_future<Status> write_future;
 
+  // 失败日志里带上已取得的 entity_id；提交线程独占写，其他失败出口只读。
+  std::string log_entity_id;
+  Clock::time_point created_at = Clock::now();
   Clock::time_point last_active = Clock::now();
 
   void touch() {
@@ -283,21 +289,31 @@ private:
 
 // 写 future 只兑现一次；失败时把任务直接作废并清掉缓存。
 void settle_write(const std::shared_ptr<TaskState>& state, Status status) {
-  std::lock_guard<std::mutex> lock(state->mu);
-  if (state->write_settled) {
-    return;
+  std::string failure;
+  {
+    std::lock_guard<std::mutex> lock(state->mu);
+    if (state->write_settled) {
+      return;
+    }
+    state->write_settled = true;
+    if (!status) {
+      failure = status.error().to_string();
+      state->terminal = true;
+      state->phase = UploadTaskState::Aborted;
+      state->cache.reset();
+      state->cache_writer.reset();
+      state->writer.reset();
+      state->write_reader.reset();
+    }
+    state->touch();
+    state->write_promise.set_value(std::move(status));
   }
-  state->write_settled = true;
-  if (!status) {
-    state->terminal = true;
-    state->phase = UploadTaskState::Aborted;
-    state->cache.reset();
-    state->cache_writer.reset();
-    state->writer.reset();
-    state->write_reader.reset();
+  if (!failure.empty()) {
+    LOG_WARN << cat("上传任务失败: task_id=", state->task_id, " storage_id=", state->storage_id,
+                    " stage=write entity_id=",
+                    state->log_entity_id.empty() ? std::string("-") : state->log_entity_id,
+                    " error=", failure);
   }
-  state->touch();
-  state->write_promise.set_value(std::move(status));
 }
 
 // 写池线程：从 reader 拉取请求体，按 TaskWriter 的节奏落缓存。
@@ -380,7 +396,21 @@ void complete_task(const std::shared_ptr<TaskState>& state, Result<UploadResult>
   state->promise.set_value(std::move(result));
 }
 
-void fail_task(const std::shared_ptr<TaskState>& state, Error error) {
+long long elapsed_ms(const TaskState& state) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - state.created_at)
+      .count();
+}
+
+void log_create_failure(const std::string& storage_id, const Error& error) {
+  LOG_WARN << cat("上传任务创建失败: storage_id=", storage_id, " error=", error.to_string());
+}
+
+// 失败日志统一从这里出：stage 标出失败发生在哪一步，便于按 task_id 串联排查。
+void fail_task(const std::shared_ptr<TaskState>& state, const char* stage, Error error) {
+  LOG_WARN << cat(
+      "上传任务失败: task_id=", state->task_id, " storage_id=", state->storage_id, " stage=", stage,
+      " entity_id=", state->log_entity_id.empty() ? std::string("-") : state->log_entity_id,
+      " error=", error.to_string());
   complete_task(state, Result<UploadResult>(std::move(error)), false);
 }
 
@@ -396,12 +426,13 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   {
     std::lock_guard<std::mutex> lock(state->mu);
     if (state->aborted) {
-      fail_task(state, err(ErrorCode::Conflict, "上传任务已中止"));
+      LOG_DEBUG << cat("上传任务中止: task_id=", state->task_id, " storage_id=", state->storage_id);
+      complete_task(state, Result<UploadResult>(err(ErrorCode::Conflict, "上传任务已中止")), false);
       return;
     }
     auto hex = state->hasher.hex_final();
     if (!hex) {
-      fail_task(state, hex.error());
+      fail_task(state, "commit:hash", hex.error());
       return;
     }
     sha256 = *hex;
@@ -424,19 +455,21 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
       return {};
     });
     if (!tx) {
-      fail_task(state, tx.error());
+      fail_task(state, "commit:entity", tx.error());
       return;
     }
   }
   if (entity.size != size) {
-    fail_task(state, err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id));
+    fail_task(state, "commit:entity",
+              err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id));
     return;
   }
+  state->log_entity_id = entity.entity_id;
 
   // 2. 同存储已有该内容的位置 -> 直接复用，不碰远端。
   auto existing = repository.find_location_by_sha(storage_id, sha256);
   if (!existing) {
-    fail_task(state, existing.error());
+    fail_task(state, "commit:location-check", existing.error());
     return;
   }
   if (*existing) {
@@ -445,6 +478,10 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
     result.entity_id = **existing;
     result.sha256 = sha256;
     result.size = size;
+    LOG_INFO << cat("上传任务完成: task_id=", state->task_id, " storage_id=", storage_id,
+                    " action=reused entity_id=", result.entity_id,
+                    " size=", std::to_string(result.size),
+                    " elapsed_ms=", std::to_string(elapsed_ms(*state)));
     complete_task(state, std::move(result), true);
     return;
   }
@@ -458,18 +495,18 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
 
   auto writer = uploadable->open_write(final_key, upload_options);
   if (!writer) {
-    fail_task(state, writer.error());
+    fail_task(state, "commit:open-write", writer.error());
     return;
   }
 
   auto reader_result = state->cache->open_reader();
   if (!reader_result) {
-    fail_task(state, reader_result.error());
+    fail_task(state, "commit:read-cache", reader_result.error());
     return;
   }
   auto reader = reader_result->lock();
   if (!reader) {
-    fail_task(state, err(ErrorCode::Io, "缓存读流已失效", "", storage_id));
+    fail_task(state, "commit:read-cache", err(ErrorCode::Io, "缓存读流已失效", "", storage_id));
     return;
   }
 
@@ -477,7 +514,7 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   for (;;) {
     auto got = reader->read(buffer.data(), buffer.size());
     if (!got) {
-      fail_task(state, got.error());
+      fail_task(state, "commit:copy", got.error());
       return;
     }
     if (*got == 0) {
@@ -487,11 +524,11 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
     while (offset < *got) {
       auto written = (*writer)->write(buffer.data() + offset, *got - offset);
       if (!written) {
-        fail_task(state, written.error());
+        fail_task(state, "commit:copy", written.error());
         return;
       }
       if (*written == 0) {
-        fail_task(state, err(ErrorCode::Io, "最终对象写入没有进展", "", storage_id));
+        fail_task(state, "commit:copy", err(ErrorCode::Io, "最终对象写入没有进展", "", storage_id));
         return;
       }
       offset += *written;
@@ -499,14 +536,14 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   }
   Status finished = (*writer)->finish();
   if (!finished) {
-    fail_task(state, finished.error());
+    fail_task(state, "commit:finish", finished.error());
     return;
   }
 
   // 4. 发布位置。失败时不删除已写对象，只报错；重试会覆盖并重新登记。
   Status published = repository.upsert_location(entity.entity_id, storage_id, final_key);
   if (!published) {
-    fail_task(state, published.error());
+    fail_task(state, "commit:publish", published.error());
     return;
   }
 
@@ -515,6 +552,10 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   result.entity_id = entity.entity_id;
   result.sha256 = sha256;
   result.size = size;
+  LOG_INFO << cat("上传任务完成: task_id=", state->task_id, " storage_id=", storage_id,
+                  " action=uploaded entity_id=", result.entity_id,
+                  " size=", std::to_string(result.size),
+                  " elapsed_ms=", std::to_string(elapsed_ms(*state)));
   complete_task(state, std::move(result), true);
 }
 
@@ -663,6 +704,8 @@ public:
 
   Status abort() override {
     std::shared_ptr<io::IByteReader> reader;
+    std::string task_id;
+    std::string storage_id;
     {
       std::lock_guard<std::mutex> lock(state_->mu);
       if (state_->terminal) {
@@ -678,12 +721,16 @@ public:
       state_->cache_writer.reset();
       state_->writer.reset();
       reader = std::move(state_->write_reader);
+      task_id = state_->task_id;
+      storage_id = state_->storage_id;
       state_->touch();
       if (state_->write_started && !state_->write_settled) {
         state_->write_settled = true;
         state_->write_promise.set_value(err(ErrorCode::Conflict, "上传任务已中止"));
       }
     }
+    // 客户端断连/关停导致的中止是常态噪声，只在 debug 级别留痕。
+    LOG_DEBUG << cat("上传任务中止: task_id=", task_id, " storage_id=", storage_id);
     // 唤醒可能阻塞在 read() 里的写线程；不能持锁调用（会 resume 连接）
     if (reader) {
       reader->abort();
@@ -744,20 +791,26 @@ public:
 
   Result<std::string> create(const UploadRequest& request) override {
     if (!is_uuid(request.storage_id)) {
-      return err(ErrorCode::InvalidArgument, "storage_id 不是合法 UUID", "", request.storage_id);
+      Error e = err(ErrorCode::InvalidArgument, "storage_id 不是合法 UUID", "", request.storage_id);
+      log_create_failure(request.storage_id, e);
+      return e;
     }
 
     auto source = registry_.get(request.storage_id);
     if (!source) {
+      log_create_failure(request.storage_id, source.error());
       return source.error();
     }
     auto uploadable = std::dynamic_pointer_cast<storage::IUploadable>(*source);
     if (!uploadable) {
-      return err(ErrorCode::NotSupported, "该存储库不支持上传", "", request.storage_id);
+      Error e = err(ErrorCode::NotSupported, "该存储库不支持上传", "", request.storage_id);
+      log_create_failure(request.storage_id, e);
+      return e;
     }
 
     auto created = io::FileCache::create(options_.cache_dir, options_.max_bytes);
     if (!created) {
+      log_create_failure(request.storage_id, created.error());
       return created.error();
     }
     auto cache = std::shared_ptr<io::ICacheFile>(std::move(*created));
@@ -770,12 +823,15 @@ public:
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (stopping_) {
-        return err(ErrorCode::Internal, "上传服务已关闭");
+        Error e = err(ErrorCode::Internal, "上传服务已关闭");
+        log_create_failure(request.storage_id, e);
+        return e;
       }
       do {
         task_id = random_hex(16);
       } while (tasks_.find(task_id) != tasks_.end());
 
+      state->task_id = task_id;
       tasks_[task_id] = std::make_shared<FileUploadTask>(std::move(state));
     }
     return task_id;
@@ -816,6 +872,7 @@ public:
         tasks.push_back(task);
       }
     }
+    LOG_INFO << cat("上传服务关停: 中止 ", std::to_string(tasks.size()), " 个任务");
     cv_.notify_all();
     if (sweeper_.joinable()) {
       sweeper_.join();
@@ -850,7 +907,10 @@ private:
       }
       for (const auto& [id, task] : expired) {
         if (!task->terminal()) {
+          LOG_DEBUG << cat("清理空闲上传任务: task_id=", id);
           (void)task->abort();
+        } else {
+          LOG_DEBUG << cat("清理已结束上传任务: task_id=", id);
         }
         tasks_.erase(id);
       }

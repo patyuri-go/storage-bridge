@@ -74,14 +74,14 @@ public:
   // 非图片/未知 MIME 在入线程池前直接返回 NotSupported。
   virtual Result<UploadFuture> commit() = 0;
 
-  // 幂等；提交开始后返回 Conflict。清理失败只记日志，不改变返回值。
+  // 幂等；提交开始后返回 Conflict。只清本地缓存与写流，不触碰远端对象。
   virtual Status abort() = 0;
 
   virtual UploadTaskState state() const = 0;
 };
 
 // 上传任务管理器：create() 返回 task id，之后用 id 取任务或提交。
-// 任务在 remove() 前一直保留；线程池只执行 commit 的远端上传、MOVE 和写库。
+// 任务在 remove() 前一直保留；线程池只执行 commit 的远端直写与登记位置。
 class IUploadTransaction {
 public:
   virtual ~IUploadTransaction() = default;
