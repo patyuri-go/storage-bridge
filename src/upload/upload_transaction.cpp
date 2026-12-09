@@ -384,14 +384,12 @@ void fail_task(const std::shared_ptr<TaskState>& state, Error error) {
   complete_task(state, Result<UploadResult>(std::move(error)), false);
 }
 
-void remove_quietly(const std::shared_ptr<storage::IUploadable>& uploadable,
-                    const std::string& key) {
-  if (uploadable) {
-    (void)uploadable->remove(key);
-  }
-}
-
-// 真正在池线程里跑的部分：缓存 -> 临时对象 -> DB 事务 -> MOVE/location。
+// 真正在池线程里跑的部分：缓存 -> 实体记录 -> 直写最终对象 -> 登记位置。
+//
+// 顺序刻意做成“先拿 entity_id、再直写最终散列路径、最后发布 location”：
+// 发布点从文件系统的 MOVE 变成 DB 的 upsert_location。代价是失败/崩溃可能在
+// 正式目录留下半截或孤儿对象、在 entities 留下没有任何 location 的实体行；
+// 同内容重试会复用同一 entity_id 与同一 final_key 并覆盖，从而自愈。
 void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::string extension) {
   std::string sha256;
   std::uint64_t size = 0;
@@ -414,6 +412,28 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   const std::string& storage_id = state->storage_id;
   IEntityRepository& repository = *state->repository;
 
+  // 1. 先创建/取得实体记录，拿到 entity_id；独立事务立即提交。
+  EntityRef entity;
+  {
+    Status tx = repository.with_transaction([&](IEntityRepository& tx_repo) -> Status {
+      auto created = tx_repo.find_or_create_entity(sha256, size, mime_type);
+      if (!created) {
+        return created.error();
+      }
+      entity = *created;
+      return {};
+    });
+    if (!tx) {
+      fail_task(state, tx.error());
+      return;
+    }
+  }
+  if (entity.size != size) {
+    fail_task(state, err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id));
+    return;
+  }
+
+  // 2. 同存储已有该内容的位置 -> 直接复用，不碰远端。
   auto existing = repository.find_location_by_sha(storage_id, sha256);
   if (!existing) {
     fail_task(state, existing.error());
@@ -429,38 +449,26 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
     return;
   }
 
-  auto known_entity = repository.find_entity_by_sha(sha256);
-  if (!known_entity) {
-    fail_task(state, known_entity.error());
-    return;
-  }
-  if (*known_entity && (*known_entity)->size != size) {
-    fail_task(state, err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id));
-    return;
-  }
-
-  const std::string temp_key = "/.sb-tmp/" + random_hex(16);
+  // 3. 直写最终散列路径（无临时对象语义，重试可覆盖残留）。
+  const std::string final_key = entity_key(state->entity_hash_dir, entity.entity_id, extension);
   storage::UploadOptions upload_options;
   upload_options.size = size;
   upload_options.overwrite = true;
   upload_options.create_parents = true;
-  upload_options.temporary = true;
 
-  auto temp_writer = uploadable->open_write(temp_key, upload_options);
-  if (!temp_writer) {
-    fail_task(state, temp_writer.error());
+  auto writer = uploadable->open_write(final_key, upload_options);
+  if (!writer) {
+    fail_task(state, writer.error());
     return;
   }
 
   auto reader_result = state->cache->open_reader();
   if (!reader_result) {
-    remove_quietly(uploadable, temp_key);
     fail_task(state, reader_result.error());
     return;
   }
   auto reader = reader_result->lock();
   if (!reader) {
-    remove_quietly(uploadable, temp_key);
     fail_task(state, err(ErrorCode::Io, "缓存读流已失效", "", storage_id));
     return;
   }
@@ -469,7 +477,6 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
   for (;;) {
     auto got = reader->read(buffer.data(), buffer.size());
     if (!got) {
-      remove_quietly(uploadable, temp_key);
       fail_task(state, got.error());
       return;
     }
@@ -478,84 +485,34 @@ void run_commit(std::shared_ptr<TaskState> state, std::string mime_type, std::st
     }
     std::size_t offset = 0;
     while (offset < *got) {
-      auto written = (*temp_writer)->write(buffer.data() + offset, *got - offset);
+      auto written = (*writer)->write(buffer.data() + offset, *got - offset);
       if (!written) {
-        remove_quietly(uploadable, temp_key);
         fail_task(state, written.error());
         return;
       }
       if (*written == 0) {
-        remove_quietly(uploadable, temp_key);
-        fail_task(state, err(ErrorCode::Io, "临时对象写入没有进展", "", storage_id));
+        fail_task(state, err(ErrorCode::Io, "最终对象写入没有进展", "", storage_id));
         return;
       }
       offset += *written;
     }
   }
-  Status temp_finished = (*temp_writer)->finish();
-  if (!temp_finished) {
-    remove_quietly(uploadable, temp_key);
-    fail_task(state, temp_finished.error());
+  Status finished = (*writer)->finish();
+  if (!finished) {
+    fail_task(state, finished.error());
     return;
   }
 
-  std::string entity_id;
-  std::string final_key;
-  bool moved = false;
-  bool reused = false;
-
-  Status tx = repository.with_transaction([&](IEntityRepository& tx_repo) -> Status {
-    auto entity = tx_repo.find_or_create_entity(sha256, size, mime_type);
-    if (!entity) {
-      return entity.error();
-    }
-    if (entity->size != size) {
-      return err(ErrorCode::Conflict, "同 SHA 实体大小不一致", "", storage_id);
-    }
-
-    auto location = tx_repo.find_location_by_sha(storage_id, sha256);
-    if (!location) {
-      return location.error();
-    }
-    if (*location) {
-      reused = true;
-      entity_id = **location;
-      return {};
-    }
-
-    entity_id = entity->entity_id;
-    final_key = entity_key(state->entity_hash_dir, entity_id, extension);
-    Status moved_status = uploadable->move(temp_key, final_key, storage::MoveOptions{true, true});
-    if (!moved_status) {
-      return moved_status;
-    }
-    moved = true;
-    return tx_repo.upsert_location(entity_id, storage_id, final_key);
-  });
-
-  if (!tx) {
-    if (moved) {
-      remove_quietly(uploadable, final_key);
-    }
-    remove_quietly(uploadable, temp_key);
-    fail_task(state, tx.error());
-    return;
-  }
-
-  if (reused) {
-    remove_quietly(uploadable, temp_key);
-    UploadResult result;
-    result.action = UploadAction::Reused;
-    result.entity_id = entity_id;
-    result.sha256 = sha256;
-    result.size = size;
-    complete_task(state, std::move(result), true);
+  // 4. 发布位置。失败时不删除已写对象，只报错；重试会覆盖并重新登记。
+  Status published = repository.upsert_location(entity.entity_id, storage_id, final_key);
+  if (!published) {
+    fail_task(state, published.error());
     return;
   }
 
   UploadResult result;
   result.action = UploadAction::Uploaded;
-  result.entity_id = entity_id;
+  result.entity_id = entity.entity_id;
   result.sha256 = sha256;
   result.size = size;
   complete_task(state, std::move(result), true);

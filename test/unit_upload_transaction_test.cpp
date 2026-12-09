@@ -437,6 +437,10 @@ TEST_F(UnitUploadTransactionTest, UploadsAndRecordsLocation) {
   EXPECT_TRUE(repository_->has_location(kStorageId, final_key));
   EXPECT_EQ(repository_->location_entity(kStorageId, final_key), kNewId);
   EXPECT_EQ(repository_->transaction_count(), 1);
+  // 直写最终路径：只打开一次写流，不再写临时对象、不再 MOVE、不再删除。
+  EXPECT_EQ(source_->open_calls, 1);
+  EXPECT_EQ(source_->move_calls, 0);
+  EXPECT_EQ(source_->remove_calls, 0);
 }
 
 TEST_F(UnitUploadTransactionTest, ReusesExistingLocationWithoutUpload) {
@@ -454,8 +458,10 @@ TEST_F(UnitUploadTransactionTest, ReusesExistingLocationWithoutUpload) {
   EXPECT_EQ(result->entity_id, kExistingId);
   EXPECT_EQ(result->sha256, kPngSha);
   EXPECT_EQ(source_->open_calls, 0);
+  EXPECT_EQ(source_->move_calls, 0);
   EXPECT_TRUE(source_->objects.empty());
-  EXPECT_EQ(repository_->transaction_count(), 0);
+  // 仍要走一次独立事务拿实体记录（命中已有实体）。
+  EXPECT_EQ(repository_->transaction_count(), 1);
 }
 
 TEST_F(UnitUploadTransactionTest, RejectsSizeMismatchBeforeUpload) {
@@ -472,9 +478,27 @@ TEST_F(UnitUploadTransactionTest, RejectsSizeMismatchBeforeUpload) {
   EXPECT_EQ(source_->open_calls, 0);
   EXPECT_TRUE(source_->objects.empty());
   EXPECT_EQ(task->state(), UploadTaskState::Failed);
+  EXPECT_EQ(repository_->transaction_count(), 1);
 }
 
-TEST_F(UnitUploadTransactionTest, UploadFailureCleansTemporaryObject) {
+TEST_F(UnitUploadTransactionTest, CreateEntityFailureFailsBeforeUpload) {
+  repository_->fail_create = true;
+
+  make_manager();
+  auto task = make_task();
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(write_task(task, png_bytes()).ok());
+
+  auto result = commit_task(task);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::Postgres);
+  EXPECT_EQ(source_->open_calls, 0);
+  EXPECT_TRUE(source_->objects.empty());
+  EXPECT_EQ(task->state(), UploadTaskState::Failed);
+  EXPECT_EQ(repository_->transaction_count(), 1);
+}
+
+TEST_F(UnitUploadTransactionTest, OpenWriteFailureFailsWithoutObject) {
   source_->fail_open = true;
 
   make_manager();
@@ -485,12 +509,14 @@ TEST_F(UnitUploadTransactionTest, UploadFailureCleansTemporaryObject) {
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Network);
+  EXPECT_EQ(source_->open_calls, 1);
   EXPECT_TRUE(source_->objects.empty());
+  EXPECT_EQ(repository_->transaction_count(), 1);
   EXPECT_EQ(task->state(), UploadTaskState::Failed);
 }
 
-TEST_F(UnitUploadTransactionTest, MoveFailureCleansTemporaryObject) {
-  source_->fail_move = true;
+TEST_F(UnitUploadTransactionTest, FinishFailureDoesNotPublishLocation) {
+  source_->fail_finish = true;
 
   make_manager();
   auto task = make_task();
@@ -500,11 +526,15 @@ TEST_F(UnitUploadTransactionTest, MoveFailureCleansTemporaryObject) {
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Storage);
-  EXPECT_TRUE(source_->objects.empty());
+  // 直写最终路径，半截对象可能留在正式目录；但绝不发布 location。
+  const std::string final_key = cat("/data/bb/bb/", kNewId, ".png");
+  EXPECT_EQ(source_->objects.count(final_key), 1u);
+  EXPECT_FALSE(repository_->has_location(kStorageId, final_key));
+  EXPECT_EQ(source_->remove_calls, 0);
   EXPECT_EQ(task->state(), UploadTaskState::Failed);
 }
 
-TEST_F(UnitUploadTransactionTest, DbFailureCleansFinalObject) {
+TEST_F(UnitUploadTransactionTest, DbFailureLeavesObjectWithoutLocation) {
   repository_->fail_upsert = true;
 
   make_manager();
@@ -515,7 +545,12 @@ TEST_F(UnitUploadTransactionTest, DbFailureCleansFinalObject) {
   auto result = commit_task(task);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Postgres);
-  EXPECT_TRUE(source_->objects.empty());
+  // 对象已落在正式路径但不登记 location，也不删除；重试会覆盖并重新登记。
+  const std::string final_key = cat("/data/bb/bb/", kNewId, ".png");
+  ASSERT_EQ(source_->objects.count(final_key), 1u);
+  EXPECT_EQ(source_->objects.at(final_key), png_bytes());
+  EXPECT_FALSE(repository_->has_location(kStorageId, final_key));
+  EXPECT_EQ(source_->remove_calls, 0);
   EXPECT_EQ(task->state(), UploadTaskState::Failed);
 }
 
