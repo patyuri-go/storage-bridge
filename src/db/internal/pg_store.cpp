@@ -197,6 +197,11 @@ Result<FileRecordOutcome> PgStore::record_file(const std::string& storage_id,
         *db_ << "select entity_id::text from entities where sha256 = :h", soci::into(out.entity_id),
             soci::use(sha256);
 
+        // 内容一致时 MIME 也应一致；顺手修复历史按扩展名写入的类型。
+        *db_ << "update entities set mime_type = :new_mime "
+                "where sha256 = :h and mime_type <> :old_mime",
+            soci::use(mime_type), soci::use(sha256), soci::use(mime_type);
+
         // 该库是否已经记录过这个实体（不论 key）
         long long on_storage = 0;
         *db_ << "select count(*) from entity_locations where entity_id = CAST(:e AS uuid) "

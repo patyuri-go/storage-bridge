@@ -3,10 +3,12 @@
 #include "hasher.hpp"
 #include "job_worker.hpp"
 #include "db/database.hpp"
+#include "mime/mime_detector.hpp"
 #include "util.hpp"
 
 #include <trantor/utils/Logger.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -18,6 +20,8 @@ namespace sb {
 namespace {
 
 constexpr std::size_t kReadChunk = 256 * 1024;
+// 与上传侧一致：只把前缀交给 libmagic，更大的内容不会提高判定质量。
+constexpr std::size_t kProbeBytes = 64 * 1024;
 
 // 把 key 按 '/' 切成非空段（key 形如 /a/b/c.flac）
 std::vector<std::string> key_segments(const std::string& key) {
@@ -130,14 +134,35 @@ Status ScanFileJob::run(JobWorker& worker) {
   if (readable == nullptr) {
     return err(ErrorCode::NotSupported, "该存储库不支持读取文件", "", key_);
   }
+  if (!ctx_->mime_detector) {
+    return err(ErrorCode::InvalidArgument, "ScanContext.mime_detector 不能为空");
+  }
   auto reader = readable->open(ref_.key);
   if (!reader) {
     return reader.error();
   }
 
-  // 读完整内容算哈希，同时统计真实字节数（entities.size 用它）
+  // 读完整内容算哈希，同时统计真实字节数（entities.size 用它），
+  // 并把前缀攒给 libmagic 按内容探测真实 MIME。
   Sha256 hasher;
   std::vector<char> buf(kReadChunk);
+  std::vector<char> probe;
+  probe.reserve(kProbeBytes);
+  mime::MimeInfo mime_info;
+  bool mime_detected = false;
+
+  auto detect_mime = [&]() -> Status {
+    auto detected = ctx_->mime_detector->detect(probe.data(), probe.size());
+    if (!detected) {
+      LOG_WARN << cat("job scan-file MIME 探测失败: ", redact_uri(ref_.key), " -> ",
+                       detected.error().to_string());
+      return detected.error();
+    }
+    mime_info = std::move(*detected);
+    mime_detected = true;
+    return {};
+  };
+
   std::uint64_t total = 0;
   std::int64_t offset = 0;
   for (;;) {
@@ -151,11 +176,27 @@ Status ScanFileJob::run(JobWorker& worker) {
     if (worker.cancelled()) {
       return {}; // 关闭中：丢弃这一轮，不写库
     }
+    if (probe.size() < kProbeBytes) {
+      const std::size_t take = std::min(kProbeBytes - probe.size(), *got);
+      probe.insert(probe.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(take));
+      if (probe.size() == kProbeBytes) {
+        // 大文件攒满前缀就判型：探测器异常时不必把整个文件读完。
+        if (Status st = detect_mime(); !st) {
+          return st;
+        }
+      }
+    }
     if (Status st = hasher.update(buf.data(), *got); !st) {
       return st;
     }
     offset += static_cast<std::int64_t>(*got);
     total += static_cast<std::uint64_t>(*got);
+  }
+
+  if (!mime_detected) {
+    if (Status st = detect_mime(); !st) {
+      return st;
+    }
   }
 
   auto hex = hasher.hex_final();
@@ -167,9 +208,10 @@ Status ScanFileJob::run(JobWorker& worker) {
     return {};
   }
 
-  auto outcome = ctx_->db->submit([this, &hex, total](IDatabase& db) {
+  std::string mime_type = std::move(mime_info.mimeType);
+  auto outcome = ctx_->db->submit([this, &hex, total, mime_type](IDatabase& db) {
     return db.record_file(ctx_->source->id(), key_, *hex, static_cast<long long>(total),
-                          mime_type_for(key_));
+                          mime_type);
   }).get();
   if (!outcome) {
     LOG_WARN << cat("job scan-file 添加失败: ", key_, " -> ", outcome.error().to_string());
@@ -293,6 +335,9 @@ Result<std::unique_ptr<Job>> make_scan_file_job(std::shared_ptr<const ScanContex
                                                 ObjectRef ref, std::string file_key) {
   if (!ctx || !ctx->source) {
     return err(ErrorCode::InvalidArgument, "ScanContext.source 不能为空");
+  }
+  if (!ctx->mime_detector) {
+    return err(ErrorCode::InvalidArgument, "ScanContext.mime_detector 不能为空");
   }
 
   std::string key = trim(std::move(file_key));

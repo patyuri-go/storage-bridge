@@ -11,6 +11,10 @@
 
 namespace sb {
 
+namespace mime {
+class IMimeDetector;
+}
+
 // 扫描模式
 //   Full   —— 读完整内容算 SHA-256，然后写库（默认）
 //   Verify —— 先按「上级目录/文件名」查 entity_locations，有大小一致的实体就认定
@@ -24,6 +28,8 @@ struct ScanContext {
   std::shared_ptr<storage::IStorageSource> source;
   DbPool* db = nullptr; // 数据库连接池，不能为空
   ScanMode mode = ScanMode::Full;
+  // 文件扫描用它按内容探测真实 MIME；必须非空（Verify 模式不会用到）。
+  std::shared_ptr<mime::IMimeDetector> mime_detector;
 };
 
 // 拼接 key：join_key("/a/b", "c.flac") -> "/a/b/c.flac"，join_key("/", "x") -> "/x"

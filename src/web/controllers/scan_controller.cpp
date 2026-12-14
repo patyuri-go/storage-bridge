@@ -117,11 +117,16 @@ void ScanController::create(const drogon::HttpRequestPtr& req,
                  if (listable == nullptr || statable == nullptr || readable == nullptr) {
                    return err(ErrorCode::NotSupported, "该存储库不支持扫描", "", storage_id);
                  }
+                 auto mime_detector = AppContext::instance().mime_detector;
+                 if (!mime_detector) {
+                   return err(ErrorCode::NotSupported, "MIME 探测器不可用", "", storage_id);
+                 }
 
                  auto ctx = std::make_shared<ScanContext>();
                  ctx->source = *source;
                  ctx->db = AppContext::instance().db.get();
                  ctx->mode = mode;
+                 ctx->mime_detector = std::move(mime_detector);
 
                  // 先把所有目标都校验/建好，避免提交到一半才发现某个路径非法
                  std::vector<std::unique_ptr<Job>> built;

@@ -124,7 +124,7 @@ ByteRange parse_range(const std::string& header, std::int64_t size) {
 }
 
 std::string content_type_for(const std::string& mime) {
-  // mime_type_for() 对未知扩展名存的是 "flac" 这种裸后缀，补成合法 Content-Type
+  // 历史数据可能存的是 "flac" 这种裸后缀（早期按扩展名写入），补成合法 Content-Type
   if (mime.find('/') != std::string::npos) {
     return mime;
   }

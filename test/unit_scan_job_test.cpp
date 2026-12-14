@@ -1,5 +1,6 @@
 #include "job_worker.hpp"
 #include "db/database.hpp"
+#include "mime/mime_detector.hpp"
 #include "scan_job.hpp"
 #include "storage/source.hpp"
 #include "storage/webdav/source.hpp"
@@ -29,6 +30,29 @@ public:
   std::string name() const override { return "test"; }
 };
 
+// 扫描测试不依赖系统 libmagic：固定返回一个可辨认的类型，并记录探测输入长度。
+class FakeMimeDetector final : public mime::IMimeDetector {
+public:
+  Result<mime::MimeInfo> detect(io::IByteReader&) override {
+    return detect(nullptr, 0);
+  }
+
+  Result<mime::MimeInfo> detect(const void* data, std::size_t len) override {
+    if (data == nullptr && len > 0) {
+      return err(ErrorCode::InvalidArgument, "MIME 探测缓冲区为空");
+    }
+    ++calls;
+    last_len = len;
+    mime::MimeInfo info;
+    info.mimeType = "application/x-detected";
+    info.extensions = {"det"};
+    return info;
+  }
+
+  int calls = 0;
+  std::size_t last_len = 0;
+};
+
 TEST(UnitScanJob, TwoLevelKey) {
   EXPECT_EQ(two_level_key(""), "");
   EXPECT_EQ(two_level_key("/"), "");
@@ -51,14 +75,23 @@ TEST(UnitScanJob, RejectsInvalidContextOrUri) {
 
   auto ctx = std::make_shared<ScanContext>();
   ctx->source = std::make_shared<FakeSource>();
+  ctx->mime_detector = std::make_shared<FakeMimeDetector>();
   expect_error(make_scan_file_job(ctx, ObjectRef{}, ""), ErrorCode::InvalidArgument,
                "file_key");
   expect_error(make_scan_folder_job(ctx, ""), ErrorCode::InvalidArgument, "folder_key");
 }
 
+TEST(UnitScanJob, RejectsMissingMimeDetector) {
+  auto ctx = std::make_shared<ScanContext>();
+  ctx->source = std::make_shared<FakeSource>();
+  expect_error(make_scan_file_job(ctx, ObjectRef{}, "/a.flac"), ErrorCode::InvalidArgument,
+               "mime_detector");
+}
+
 TEST(UnitScanJob, BuildsJobs) {
   auto ctx = std::make_shared<ScanContext>();
   ctx->source = std::make_shared<FakeSource>();
+  ctx->mime_detector = std::make_shared<FakeMimeDetector>();
 
   auto file = make_scan_file_job(ctx, ObjectRef{}, "/a.flac");
   ASSERT_TRUE(file.ok());
@@ -115,13 +148,15 @@ TEST(UnitScanJob, FullScanHashesAndRecordsFile) {
 
   EXPECT_CALL(*db, record_file("sid", "/a.flac",
                                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-                               5, "audio/flac"))
+                               5, "application/x-detected"))
       .WillOnce(::testing::Return(Result<FileRecordOutcome>(FileRecordOutcome{})));
 
+  auto detector = std::make_shared<FakeMimeDetector>();
   auto ctx = std::make_shared<ScanContext>();
   ctx->source = source;
   ctx->db = pool->get();
   ctx->mode = ScanMode::Full;
+  ctx->mime_detector = detector;
 
   ObjectRef file_ref;
   file_ref.key = "/a.flac";
@@ -132,6 +167,8 @@ TEST(UnitScanJob, FullScanHashesAndRecordsFile) {
   JobWorker worker(1, 10);
   Status st = (*job)->run(worker);
   EXPECT_TRUE(st.ok()) << st.error().to_string();
+  EXPECT_EQ(detector->calls, 1);
+  EXPECT_EQ(detector->last_len, 5u);
 }
 
 TEST(UnitScanJob, VerifySkipsWhenSizeMatches) {
@@ -163,10 +200,12 @@ TEST(UnitScanJob, VerifySkipsWhenSizeMatches) {
   EXPECT_CALL(*db, location_matches_size("sid", "a.flac", 5))
       .WillOnce(::testing::Return(Result<bool>(true)));
 
+  auto detector = std::make_shared<FakeMimeDetector>();
   auto ctx = std::make_shared<ScanContext>();
   ctx->source = source;
   ctx->db = pool->get();
   ctx->mode = ScanMode::Verify;
+  ctx->mime_detector = detector;
 
   ObjectRef ref;
   ref.key = "/a.flac";
@@ -178,6 +217,7 @@ TEST(UnitScanJob, VerifySkipsWhenSizeMatches) {
   JobWorker worker(1, 10);
   Status st = (*job)->run(worker);
   EXPECT_TRUE(st.ok()) << st.error().to_string();
+  EXPECT_EQ(detector->calls, 0);
 }
 
 } // namespace

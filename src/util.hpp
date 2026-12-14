@@ -30,10 +30,6 @@ std::string join_uri(const std::string& base, const std::string& name);
 std::string redact_uri(const std::string& in);
 std::string basename_of(const std::string& uri);
 
-// 按扩展名取 MIME：常见类型走映射表；表里没有的直接返回小写扩展名本身
-// （如 "typ" / "jsonl"）；完全没有扩展名才返回 application/octet-stream
-std::string mime_type_for(const std::string& path);
-
 // 去掉首尾空白（空格 / 制表符 / 换行）
 std::string trim(std::string s);
 

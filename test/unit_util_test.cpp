@@ -47,14 +47,6 @@ TEST(UnitUtil, BasenameOf) {
   EXPECT_EQ(basename_of("plain.txt"), "plain.txt");
 }
 
-TEST(UnitUtil, MimeTypeFor) {
-  EXPECT_EQ(mime_type_for("a.flac"), "audio/flac");
-  EXPECT_EQ(mime_type_for("A.FLAC"), "audio/flac");
-  EXPECT_EQ(mime_type_for("/dav/a.jpg"), "image/jpeg");
-  EXPECT_EQ(mime_type_for("a.unknown"), "unknown");
-  EXPECT_EQ(mime_type_for("noext"), "application/octet-stream");
-}
-
 TEST(UnitUtil, TrimAndLower) {
   EXPECT_EQ(trim("  abc \t\n"), "abc");
   EXPECT_EQ(trim("   "), "");
